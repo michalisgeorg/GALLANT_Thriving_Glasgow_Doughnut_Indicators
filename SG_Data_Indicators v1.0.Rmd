@@ -1,0 +1,1785 @@
+---
+title: "SG_Data_Indicators"
+author: "Michail Georgiou"
+date: "2025-07-21"
+output:
+  html_document:
+    code_folding: hide
+---
+
+
+This script is to construct various indicators for Glasgow from Scottish Government publicly available data.
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from SG data are:
+
+*  1. Education:
+  
+  *  a. Percentage of datazones where the average of the highest SCQF level for school leavers was greater than 6 (equivalent to Nat 6) (NOT INCLUDED IN DD)
+  *  b. The percentage of school leavers going to a 'positive destination' on leaving school in Glasgow (all areas)
+
+*  2. Peace & Justice:
+  
+  *  a. Crime rate in Glasgow per 10,000 population
+
+*  3. Enhance Wellbeing:
+  
+  *  a. Percentage of Glasgow local authority classified as Vacant and Derelict Land (VDL).
+  
+*  4. Social Equity:
+  
+  *  a. Gap in percentage of school leavers with positive destinations between most deprived 15% and other areas (SIMD-based)
+  
+*  5. Health:
+  
+  *  a. Healthy life expectancy at birth in Glasgow.
+
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven, janitor,imputeTS, openxlsx)
+
+```
+
+# Education Indicators
+## a. Areas with School Leavers level 4/5/6 (NOT INCLUDED IN DD)
+
+SG Data for this indicator can be downloaded from: https://statistics.gov.scot/resource?uri=http%3A%2F%2Fstatistics.gov.scot%2Fdata%2Feducational-attainment-of-school-leavers
+
+This dataset contains a weighted average of the highest level of qualification achieved by school leavers, for all leavers within a data zone and intermediate zone in Scotland, over three academic years. The latest 3-year period is 2021/22-2023/24. 
+
+We use this dataset to calculate a percentage of areas with an weighted average SCQF score over 4,5,6 in each 3-year period in Glasgow. 
+The indicator we calculate is: Percentage of Datazones where the average of the highest SCQF level for school leavers was greater than 6 (equivalent to Nat 6).
+
+### Data Loading & Cleaning
+Here we load the .csv file downloaded. We then clean the data to keep only columns of interest and data at DZ level. 
+
+```{r school leavers data loading}
+
+# Load data
+sl_data <- read.csv(here("Data", "Scottish Government", "Education", "Educational attainment of school leavers 2024.csv"))
+
+# Data cleaning
+sl_data <- sl_data %>%
+  select(-Measurement, -Units) %>%
+  filter(FeatureType == "2011 Data Zone") %>%
+  select(-FeatureType)
+
+```
+
+### Bring in 2011 DZ Lookup
+Here we bring in a 2011 DZ lookup file to identify DZs in Glasgow (LA) within the sl_data. 
+
+The lookup file can be downloaded from: https://statistics.gov.scot/data/data-zone-lookup
+
+```{r load 2011 DZ lookup}
+
+# Load shapefile
+DZ_lkp <- st_read(here("Data", "Geography", "2011_DZ_Lookup", "DataZone2011lookup_2024-12-16.csv"))
+
+# Keep columns of interest
+DZ_lkp <- DZ_lkp %>%
+  select(DZ2011_Code, LA_Code, LA_Name)
+
+```
+
+### Add LA to school leavers data
+Here we identify the 2011 DZs in Glasgow within the school leavers data. 
+
+```{r identify Glasgow DZs}
+
+# Add LAs in school leavers data
+sl_data <- sl_data %>%
+  left_join(DZ_lkp, by = c("FeatureCode" = "DZ2011_Code"))
+
+```
+
+### Keep Glasgow data
+Here we keep school leavers data only for 2011 DZs in Glasgow City.
+In general there are 746 DZs in Glasgow. We create a table with the number of DZs covered in the school leavers dataset for each 3-year academic period. 
+
+```{r glasgow data}
+
+# Keep Glasgow school leavers data
+sl_data <- sl_data %>%
+  filter(LA_Name == "Glasgow City")
+
+# Create a table with the number of DZs covered in each 3-year period
+sl_data %>%
+  count(DateCode) %>%
+  arrange(DateCode) %>%
+  kable(col.names = c("Academic Period", "DZ Count"), align = "lc")
+
+```
+
+### Calculate the percentage of DZs in Glasgow with >4,>5,>6  
+Here we calculate the percentage of DZs in Glasgow with a weighted average SCQF score over 4,5,6 in each 3-year period. We then plot for each threshold.
+
+```{r DZ sl perc Glasgow calc} 
+
+# Count perc of DZs above each threshold (4,5,6) by 3-year period
+sl_summary <- sl_data %>%
+  group_by(DateCode) %>%
+  summarise(
+    total = n(),
+    over_4 = sum(Value > 4),
+    over_5 = sum(Value > 5),
+    over_6 = sum(Value > 6),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    pct_over_4 = over_4 / total * 100,
+    pct_over_5 = over_5 / total * 100,
+    pct_over_6 = over_6 / total * 100
+  ) %>%
+  select(DateCode, starts_with("pct")) %>%
+  pivot_longer(
+    cols = starts_with("pct"),
+    names_to = "Threshold",
+    values_to = "Percentage"
+  ) %>%
+  mutate(
+    Threshold = recode(Threshold,
+      pct_over_4 = "Over 4",
+      pct_over_5 = "Over 5",
+      pct_over_6 = "Over 6"
+    ),
+    Threshold = factor(Threshold, levels = c("Over 4", "Over 5", "Over 6")),
+    Threshold = forcats::fct_drop(Threshold),
+    YearPeriod = str_c(str_sub(DateCode, 1, 4), "/", str_sub(DateCode, -2, -1)),
+    Label = paste0(round(Percentage, 1), "%")
+  )
+
+# Set years as ordered factor
+year_levels <- sl_summary %>%
+  arrange(DateCode) %>%
+  distinct(YearPeriod) %>%
+  pull(YearPeriod)
+
+sl_summary <- sl_summary %>%
+  mutate(YearPeriod = factor(YearPeriod, levels = year_levels))
+
+# Set plot aesthetics
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+base_font_size <- 16
+
+# Plot
+dzs_w_scqf_abv_456_glasgow_plot <- ggplot(sl_summary, aes(x = YearPeriod, y = Percentage, color = Threshold, group = Threshold)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = Label),
+    nudge_y = -6,
+    size = 4,
+    check_overlap = TRUE,
+    na.rm = TRUE
+  ) +
+  scale_x_discrete(
+    limits = year_levels
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, 20),
+    labels = scales::percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(
+    values = cbPalette,
+    breaks = c("Over 4", "Over 5", "Over 6"),
+    labels = c("Over 4", "Over 5", "Over 6")
+  ) +
+  labs(
+    title = "% of Glasgow DZs Above Avg SCQF Thresholds",
+    x = "\nAcademic Period",
+    y = "% of DZs\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    strip.text = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 30, hjust = 1)
+  )
+
+# Show plot
+dzs_w_scqf_abv_456_glasgow_plot
+
+# Save plot
+ggsave(
+  here("Outputs", "DZs_w_scqf_abv_456_Glasgow.jpg"),
+  dzs_w_scqf_abv_456_glasgow_plot,
+  width = 12,
+  height = 8,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT USED IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd EDU1}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "EDU"
+UNIT <- "Percentage"
+INDCD <- "EDU1"
+
+# Prepare data
+scqf_over6_output <- sl_summary %>%
+  filter(Threshold == "Over 6") %>%
+  mutate(
+    YEAR = case_when(
+      TRUE ~ str_extract(DateCode, "\\d{4}/\\d{2}$")
+      ),
+    YEAR = as.numeric(str_sub(YEAR, 1, 4)) + 1,
+    YEAR = as.character(YEAR),
+    VALUE = Percentage
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+scqf_over6_output <- scqf_over6_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+scqf_over6_output <- scqf_over6_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- scqf_over6_output %>%
+  filter(!is.na(VALUE)) %>%
+  pull(YEAR)
+
+# Add metadata
+scqf_over6_output <- scqf_over6_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "scqf_over6_output"
+#   )
+
+# View final output
+print(scqf_over6_output)
+
+```
+
+## b. School Leavers Positive Destinations (All Areas)
+This indicator calculates the percentage of school leavers going to a 'positive destination' after school for the whole of Glasgow.
+
+Positive destinations include: higher education, further education, training, voluntary work, employment, activity agreements.
+
+The relevant dataset can be downloaded freely from:https://statistics.gov.scot/resource?uri=http%3A%2F%2Fstatistics.gov.scot%2Fdata%2Fpositive-destinations
+
+We also use SG data on the Publicly Funded schools that were open on 30 April 2025. 
+
+This dataset can be downloaded from: https://www.gov.scot/publications/school-contact-details/
+
+We use the school code to match schools with positive destination data and identify publicly funded schools located within the Glasgow City area. 
+
+### Load Positive Destinations dataset
+
+```{r load positive dest dataset}
+
+pos_dest_data <- read.csv(here("Data", "Scottish Government", "Education", "School Leavers Positive Destinations (2024).csv"))
+
+```
+
+### Load list of publicly funded schools in Scotland
+
+```{r load publ funded schools sc}
+
+# Load data
+sch_list <- read_xlsx(
+  here("Data", "Scottish Government", "Education", "Publicly Funded Schools Scotland List (30.04.2025).xlsx"),
+  sheet = 3,
+  skip = 5
+) 
+
+# Clean data
+sch_list <- sch_list %>%
+  select("Seed Code", "LA Name", "Post Code")
+
+```
+
+### Add LA to positive destination data
+Here we bring the local authority from the schools' list to the positive destination data
+
+```{r merge pos dest schl list}
+
+# Merge positive destination and school list data
+pos_dest_data <- pos_dest_data %>%
+  left_join(sch_list, by = c("FeatureCode" = "Seed Code")) %>%
+  rename('LA' = 'LA Name')
+
+# Keep only data for Glasgow City
+pos_dest_data <- pos_dest_data %>%
+  filter(LA == "Glasgow City")
+
+```
+
+### Final data cleaning
+Here we clean the data to keep percentages for real data only and SIMD quintile = 1 as the most deprived areas. 
+
+```{r data final clean}
+
+# Data cleaning
+pos_dest_data <- pos_dest_data %>%
+  filter(School.Comparator == "Real Establishment") %>%
+  mutate(
+    DateCode = str_replace(DateCode, "Academic year (\\d{4})-(\\d{2})", "\\1/\\2")
+  )
+
+# Convert percentages to numeric
+pos_dest_data <- pos_dest_data %>%
+  mutate(
+    Value = na_if(Value, "*"),      
+    Value = as.numeric(Value)       
+  )
+
+```
+
+### Calculate average percentage in positive destinations
+Here we calculate the average percentage of school leavers across Glasgow.
+
+```{r pos des calc glasgow}
+
+# Set order of years 
+year_levels <- unique(pos_dest_data$YearPeriod)
+
+# Calculate median percentage by year
+median_summary <- pos_dest_data %>%
+  group_by(DateCode) %>%
+  summarise(
+    MedianPct = median(Value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    Label = paste0(round(MedianPct, 0), "%")
+  )
+
+# Colour palette 
+cbPalette <- c("#0072B2")  
+
+# Set font size
+base_font_size <- 16
+
+# Plot
+positive_dest_plot <- ggplot(median_summary, aes(x = DateCode, y = MedianPct, group = 1, color = "Median")) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = Label),
+    nudge_y = -2,
+    size = 4,
+    check_overlap = TRUE
+  ) +
+  scale_x_discrete(
+    limits = year_levels
+  ) +
+  scale_y_continuous(
+    limits = c(60, 100),
+    breaks = seq(60, 100, 20),
+    labels = percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(
+    values = cbPalette,
+    labels = "Median %",
+    name = NULL
+  ) +
+  labs(
+    title = "Median % in Positive Destinations (All Glasgow)",
+    x = "\nAcademic Period",
+    y = "% of School Leavers\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    legend.title = element_blank(),
+    strip.text = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+# Show plot
+positive_dest_plot
+
+# Save plot
+ggsave(
+  here("Outputs", "Positive_dest_all_areas_Glasgow.jpg"),
+  positive_dest_plot,
+  width = 12,
+  height = 8,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd EDU4}
+
+# Set indicators metadata
+DMNCD <- "EDU"
+UNIT <- "Percentage"
+INDCD <- "EDU4"
+
+# Prepare positive destinations indicator
+positive_dest_output <- median_summary %>%
+  mutate(
+    YEAR = as.numeric(str_sub(DateCode, 1, 4)) + 1,
+    YEAR = as.character(YEAR),
+    VALUE = MedianPct,
+    LA = "Glasgow City"
+    ) %>%
+  select(
+    YEAR,
+    VALUE,
+    LA
+    )
+
+# Add missing years and interpolate/extrapolate
+positive_dest_output <- positive_dest_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+positive_dest_output <- positive_dest_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- positive_dest_output %>%
+  filter(!is.na(VALUE)) %>%
+  pull(YEAR)
+
+# Add metadata
+positive_dest_output <- positive_dest_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "positive_dest_output"
+  )
+
+# View final output
+print(positive_dest_output)
+
+```
+
+# Peace & Justice Indicators
+## a. Crime rate in Glasgow per 10,000 population.
+
+SG Data for this indicator can be downloaded from: https://www.gov.scot/collections/recorded-crime-in-scotland/
+
+This dataset contains crimes and offences recorded in Scotland and each local authority from 2014-15 to 2024-25. 
+
+Crimes include:
+
+*   Non-sexual crimes of violence
+*   Sexual crimes
+*   Crimes of dishonesty
+*   Damage and reckless behaviour
+*   Crimes against society
+*   Coronavirus restrictions
+
+Offences include:
+
+*   Antisocial offences
+*   Miscellaneous offences
+*   Road traffic offences
+
+We download the .xlsx file with latest data. For this indicator we use "Table 4": Crimes and offences recorded in Scotland per 10,000 population, 2015-16 to 2024-25.
+
+We use total crime data only for Glasgow City and the whole of Scotland. 
+
+### Data Loading & Cleaning
+Here we load the .xlsx file downloaded. We then clean the data to keep only columns of interest; total crime data for Glasgow City and Scotland. 
+
+```{r crime data loading, fig.width = 16, fig.height = 14, out.width= "90%"}
+
+# Read in crime data
+crime_data <- read_excel(
+  path = here("Data", "Scottish Government", "Crime", "Recorded+Crime+in+Scotland+2024-25+tables.xlsx"),
+  sheet = "Table_4",
+  skip = 2
+)
+
+# Remove 2 rows at the end
+crime_data <- head(crime_data, -2)
+
+# Fix names
+crime_data <- crime_data %>%
+  rename_with(~ gsub("\\s*\\[note.*?\\]", "", .x)) %>%
+  rename_with(~ gsub("[ /-]", "_", .x)) %>%
+  rename_with(tolower)
+
+# Keep data for total crimes for Glasgow and Scotland only
+crime_data <- crime_data %>%
+  filter(local_authority %in% c("Glasgow City", "Scotland"),
+         crime_group == "Total Crimes") %>%
+  select(-crime_offence_type)
+
+# Tidy up the table and store as new df
+crime_table_df <- crime_data %>%
+  mutate(across(matches("^\\d{4}_\\d{2}$"), as.numeric)) %>%
+  pivot_longer(
+    cols = matches("^\\d{4}_\\d{2}$"),
+    names_to = "Year",
+    values_to = "Rate"
+  ) %>%
+  mutate(Rate = round(Rate, 2)) %>%
+  arrange(Year, local_authority)
+
+# Show table 
+crime_table_df %>%
+  kable(
+    caption = "Recorded Crime Rates\n(Number of crimes per 10,000 population)",
+    col.names = c("Local Authority", "Crime Group", "Year", "Rate"),
+    align = "lllc",
+    format = "html" 
+  ) %>%
+  kable_styling(full_width = FALSE, position = "center") %>%
+  column_spec(1, extra_css = "padding-right: 20px;") %>%
+  column_spec(2, extra_css = "padding-right: 20px;") %>%
+  column_spec(3, extra_css = "padding-right: 20px;")
+
+```
+
+### Plot crime rate in Glasgow per 10,000 population
+Here we plot the crime rate indicator. This is the total number of crimes per 10,000 population in Glasgow and Scotland. 
+
+```{r plot crime data, fig.width = 16, fig.height = 14, out.width= "90%"}
+
+# Set colour palette
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+# Set font size
+base_font_size <- 16
+
+# Rename Rate to Label
+crime_table_df <- crime_table_df %>%
+  mutate(Label = Rate) 
+
+# Fix order of years
+year_levels <- unique(crime_table_df$Year) 
+
+# Set x,y limits
+y_min <- min(crime_table_df$Rate) * 0.9
+y_max <- max(crime_table_df$Rate) * 1.1
+
+# Plot
+crime_rate_plot <- ggplot(crime_table_df, aes(x = Year, y = Rate, color = local_authority, group = local_authority)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 4) +
+  geom_text(
+    aes(label = Label),
+    nudge_y = (y_max - y_min) * 0.03, 
+    size = 6,
+    check_overlap = TRUE,
+    na.rm = TRUE
+  ) +
+  scale_x_discrete(limits = year_levels) +
+  scale_y_continuous(
+    limits = c(y_min, y_max),
+    breaks = seq(floor(y_min/100)*100, ceiling(y_max/100)*100, by = 200),
+    labels = scales::comma
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Recorded Crime Rates in Glasgow vs Scotland\n",  
+    x = "\nFinancial Year",
+    y = "Number of Crimes per 10,000 population\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    axis.text.x = element_text(angle = 30, hjust = 1),
+    plot.title = element_text(face = "bold", size = base_font_size + 4)
+  )
+
+# Show plot
+crime_rate_plot
+
+# Save plot
+ggsave(
+  here("Outputs", "crime_rate_Glasgow_Scotland.jpg"),
+  crime_rate_plot,
+  width = 12,
+  height = 10,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd PEACE2}
+
+# Set indicators metadata
+DMNCD <- "PEACE"
+UNIT <- "Crimes per 10,000 population"
+INDCD <- "PEACE2"
+
+# Prepare data
+crime_output <- crime_table_df %>%
+  filter(local_authority == "Glasgow City") %>%
+  mutate(
+    YEAR = as.numeric(str_sub(Year, 1, 4)) + 1,
+    VALUE = Rate,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    YEAR,
+    VALUE,
+    LA
+    )
+
+# Flag real years
+real_years <- crime_output$YEAR
+
+# Complete 2015-2024 and impute missing years
+crime_output <- crime_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Add metadata
+crime_output <- crime_output %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      as.numeric(YEAR) %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "crime_output"
+  )
+
+# View final output
+print(crime_output)
+
+```
+
+# Enhance Wellbeing Indicators
+## a. Percentage of Vacant and Derelict Land (VDL)
+
+SG data for this indicator are downloaded from the official Scottish Vacant and Derelict Land Statistics website. There is a separate dataset for each year included in this indicator: 
+
+  *2024: https://www.gov.scot/publications/scottish-vacant-derelict-land-statistics-2024/documents/ ("Tables" file).
+  
+  *2023: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2023/documents/ ("Scottish Vacant and Derelict Land Survey 2023 - Statistics - Tables" file).
+  
+  *2022: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2022/documents/ ("Tables" file).
+  
+  *2021: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2021/documents/ ("Scottish Vacant and Derelict Land Survey 2021 - Tables and Charts" file).
+  *2020: Data not published for this year. 
+  
+  *2019: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2019/documents/ ("Tables and Figures" file).
+  
+  *2018: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2018/documents/ ("Tables and charts" file).
+  
+  *2017: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2017/documents/ ("Charts and Tables" file).
+  
+  *2016: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2016/documents/ ("Tables and Charts" file).
+  
+  *2015: https://www.gov.scot/publications/scottish-vacant-derelict-land-survey-2015/documents/ ("Scottish Vacant and Derelict Land Survey 2015 - Tables and Charts" file).
+
+We download data for the 2015-2024 period and rename downloaded files by their year (e.g., 2024.xlsx, etc.).  
+
+Each of these datasets contains the number of VDL sites, their area in hectares and the % change from the previous year for each LA in Scotland. Percentages calculated in these datasets represent the percentage the total VDL in Scotland that each Scottish LA contains. As such, we only use the area in hectares for Glasgow LA to calculate the percentage of the Glasgow LA classified as VDL for each year. To do this, we supplement the data with the boundaries of the Glasgow LA from: https://www.data.gov.uk/dataset/8e3a4564-8081-42ec-8772-03ade11d4acf/local-authority-boundaries-scotland1. 
+
+We use the Glasgow LA boundaries to calculate the total area covered by the Glasgow local authority. We then calculate the % of land classified as VDL in Glasgow LA using the area in hectares from the above VDL datasets. 
+
+### VDL Data Loading & Cleaning
+Here we load the VDL files downloaded. We then clean the data to keep only columns for Glasgow LA and the VDL area in hectares. 
+
+```{r vdl data loading}
+
+# Read 2024 data & keep Glasgow only
+data_2024 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2024.xlsx"),
+  sheet = "Table_2",
+  skip = 9
+) %>%
+  select(1, 8) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2023 data & keep Glasgow only
+data_2023 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2023.xlsx"),
+  sheet = "Table_2",
+  skip = 9
+) %>%
+  select(1, 8) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2022 data & keep Glasgow only
+data_2022 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2022.xlsx"),
+  sheet = "Table_2",
+  skip = 9
+) %>%
+  select(1, 8) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2021 data & keep Glasgow only
+data_2021 <- read_ods(
+  here("Data", "Scottish Government", "VDL", "2021.ods"),
+  sheet = "Table_2",
+  skip = 9
+) %>%
+  select(1, 8) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2019 data & keep Glasgow only
+data_2019 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2019.xlsx"),
+  sheet = "Table 2",
+  skip = 4
+) %>%
+  select(2, 9) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2018 data & keep Glasgow only
+data_2018 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2018.xlsx"),
+  sheet = "Table 2",
+  skip = 4
+) %>%
+  select(2, 9) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2017 data & keep Glasgow only
+data_2017 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2017.xlsx"),
+  sheet = "Table 1",
+  skip = 4
+) %>%
+  select(2, 9) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2016 data & keep Glasgow only
+data_2016 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2016.xlsx"),
+  sheet = "Table 1",
+  skip = 4
+) %>%
+  select(2, 9) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Read 2015 data & keep Glasgow only
+data_2015 <- read_excel(
+  here("Data", "Scottish Government", "VDL", "2015.xls"),
+  sheet = "Table 1",
+  skip = 4
+) %>%
+  select(2, 9) %>%
+  setNames(c("LA", "area")) %>%
+  filter(LA == "Glasgow City")
+
+# Bind all data together
+all_data <- bind_rows(
+  data_2015 %>% mutate(year = 2015),
+  data_2016 %>% mutate(year = 2016),
+  data_2017 %>% mutate(year = 2017),
+  data_2018 %>% mutate(year = 2018),
+  data_2019 %>% mutate(year = 2019),
+  data_2021 %>% mutate(year = 2021),
+  data_2022 %>% mutate(year = 2022),
+  data_2023 %>% mutate(year = 2023),
+  data_2024 %>% mutate(year = 2024)
+)
+
+```
+
+### Glasgow LA Boudaries Loading & Cleaning
+Here we load the shapefile with the LA boundaries for all Scottish LAs. We keep only boundaries for Glasgow LA and keep the total area in hectares. 
+
+```{r glasgow la boundaries load}
+
+# Read in the LA boundaries shapefile
+LA_boundaries <- st_read(here("Data", "Geography", "LA Boundaries Scotland", "pub_las.shp"))
+
+# Keep Glasgow only and remove geography and code
+glasgow_boundaries <- LA_boundaries %>%
+  filter(local_auth == "Glasgow City") %>%
+  select(-code) %>%
+  st_drop_geometry()
+
+```
+
+### Calculate VDL % Indicator
+Here we calculate the % of Glasgow LA that is classified as VDL. We use the total area in hectares for Glasgow from the Glasgow LA boundaries and the VDL area in hectares from the VDL data loaded above. 
+
+```{r calc glasgow vdl indicator}
+
+# Total area of Glasgow
+total_area <- glasgow_boundaries$hectares
+
+# Calculate VDL percentage for each year
+all_vdl_data <- all_data %>%
+  mutate(VDL_pct = round((area / total_area) * 100, 2)) %>%
+  rename(`vdl_area (ha)` = area)
+
+# Create table for VDL %
+all_vdl_data %>%
+  select(year, `vdl_area (ha)`, VDL_pct) %>%
+  kable(
+    caption = "Percentage of Glasgow LA Covered by Vacant & Derelict Land (VDL)",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd BLDSOL2}
+
+# Set indicators metadata
+DMNCD <- "WELL"
+UNIT <- "Percentage"
+INDCD <- "WELL3"
+
+# Prepare data
+vdl_output <- all_vdl_data %>%
+  select(
+    year,
+    VDL_pct,
+    LA
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = VDL_pct
+    )
+
+# Flag real years
+real_years <- vdl_output$YEAR
+
+# Complete years and impute missing ones
+vdl_output <- vdl_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(YEAR) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Add metadata
+vdl_output <- vdl_output %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      as.numeric(YEAR) %in% real_years,
+      "Real",
+      "Imputed"
+    )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "vdl_output"
+  )
+
+# View final output
+print(vdl_output)
+
+```
+
+### Plot VDL % Indicator
+Here we create a plot for the VDL % indicator for Glasgow LA. 
+
+```{r plot vdl glasgow prct, fig.width = 16, fig.height = 14, out.width= "90%"}
+
+# Set base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Prepare data 
+plot_data_vdl <- all_vdl_data %>%
+  select(year, VDL_pct) %>%
+  mutate(
+    indicator = "Vacant & Derelict Land"
+  )
+
+# Plot
+plot_vdl <- ggplot(plot_data_vdl, aes(x = year, y = VDL_pct, color = indicator)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(VDL_pct, 2), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 0.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_vdl$year), max(plot_data_vdl$year), by = 1)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 10),
+    labels = function(x) paste0(round(x, 2), "%")
+  ) +
+  scale_color_manual(values = "#009E73") +
+  labs(
+    title = "Percentage of Glasgow LA Covered by Vacant & Derelict Land",
+    x = "\nYear",
+    y = "% of LA\n",
+    color = ""
+  ) +
+  theme_minimal(base_size = 26) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_vdl)
+
+# Save plot
+ggsave(here("Outputs", "vdl_prcnt_glasgow.jpg"),
+       plot_vdl, width = 20, height = 16, units = "in", dpi = 300)
+
+```
+
+# Social Equity Indicators
+## a. School leaver positive destinations - deprivation gap (%)
+This indicator calculates Gap in percentage of school leavers with positive destinations between most deprived 15% and other areas (SIMD-based). 
+
+Positive destinations include: higher education, further education, training, voluntary work, employment, activity agreements.
+
+The relevant dataset can be downloaded freely from:https://statistics.gov.scot/resource?uri=http%3A%2F%2Fstatistics.gov.scot%2Fdata%2Fpositive-destinations
+
+We also use SG data on the Publicly Funded schools that were open on 30 April 2025. 
+
+This dataset can be downloaded from: https://www.gov.scot/publications/school-contact-details/
+
+We use the school code to match schools with positive destination data and identify publicly funded schools located within the Glasgow City area. 
+
+### Load Positive Destinations dataset
+
+```{r load positive dest Q1 dataset}
+
+pos_dest_data <- read.csv(here("Data", "Scottish Government", "Education", "School Leavers Positive Destinations (2024).csv"))
+
+```
+
+### Load list of publicly funded schools in Scotland
+
+```{r load publ funded schools sc Q1}
+
+# Load data
+sch_list <- read_xlsx(
+  here("Data", "Scottish Government", "Education", "Publicly Funded Schools Scotland List (30.04.2025).xlsx"),
+  sheet = 3,
+  skip = 5
+) 
+
+# Clean data
+sch_list <- sch_list %>%
+  select("Seed Code", "LA Name", "Post Code")
+
+```
+
+### Add LA to positive destination data
+Here we bring the local authority from the schools' list to the positive destination data
+
+```{r merge pos dest schl list Q1}
+
+# Merge positive destination and school list data
+pos_dest_data <- pos_dest_data %>%
+  left_join(sch_list, by = c("FeatureCode" = "Seed Code")) %>%
+  rename('LA' = 'LA Name')
+
+# Keep only data for Glasgow City
+pos_dest_data <- pos_dest_data %>%
+  filter(LA == "Glasgow City")
+
+```
+
+### Bring in SIMD 2020 Lookup
+Here we bring in the postcode to SIMD 2020 lookup file to match schools with deprivation levels. 
+
+The lookup file can be downloaded from: https://www.gov.scot/publications/scottish-index-of-multiple-deprivation-2020v2-postcode-look-up/
+
+```{r simd lookup Q1}
+
+# Load postcode to SIMD lookup file
+pcd_simd <- read_xlsx(
+  here("Data", "Deprivation", "SIMD 2020", "pcd_simd2020v2_lookup.xlsx"),
+  sheet = 2
+)
+
+# Merge with positive destination data
+pos_dest_data <- pos_dest_data %>%
+  left_join(pcd_simd, by = c("Post Code" = "Postcode"))
+
+```
+
+### Final data cleaning
+Here we clean the data to keep percentages for real data only and create the two deprivation groups based on SIMD vigintiles.
+
+The most deprived 15% consists of SIMD vigintiles 1-3; other areas consist of vigintiles 4–20.
+
+```{r data final clean Q1}
+
+# Data cleaning
+pos_dest_data <- pos_dest_data %>%
+  filter(School.Comparator == "Real Establishment") %>%
+  mutate(
+    SIMD2020_Vigintile = as.numeric(SIMD2020_Vigintile),
+    DateCode = str_replace(DateCode, "Academic year (\\d{4})-(\\d{2})", "\\1/\\2")
+  )
+
+# Convert percentages to numeric
+pos_dest_data <- pos_dest_data %>%
+  mutate(
+    Value = na_if(Value, "*"),      
+    Value = as.numeric(Value)       
+  )
+
+```
+
+### Calculate average percentage in positive destinations
+Here we calculate the gap in the median percentage of school leavers with positive destinations between the most deprived 15% of areas (SIMD vigintiles 1-3) and other areas (SIMD vigintiles 4-20) in Glasgow.
+
+```{r pos des calc glasgow Q1}
+
+# Set order of years chronologically
+year_levels <- pos_dest_data %>%
+  distinct(DateCode) %>%
+  arrange(as.numeric(str_sub(DateCode, 1, 4))) %>%
+  pull(DateCode)
+
+# Calculate median percentage for each deprivation group by year
+median_summary <- pos_dest_data %>%
+  mutate(
+    DeprivationGroup = case_when(
+      SIMD2020_Vigintile %in% 1:3 ~ "Most deprived 15%",
+      SIMD2020_Vigintile %in% 4:20 ~ "Other areas",
+      TRUE ~ NA_character_
+    )
+  ) %>%
+  filter(!is.na(DeprivationGroup)) %>%
+  group_by(DateCode, DeprivationGroup) %>%
+  summarise(
+    MedianPct = median(Value, na.rm = TRUE),
+    .groups = "drop"
+  ) %>%
+  tidyr::pivot_wider(
+    names_from = DeprivationGroup,
+    values_from = MedianPct
+  ) %>%
+  mutate(
+    Gap = pmax(0, pmin(100, `Other areas` - `Most deprived 15%`)),
+    Label = paste0(round(Gap, 0), "%")
+  )
+
+# Colour palette 
+cbPalette <- c("#0072B2")  
+
+# Set font size
+base_font_size <- 15
+
+# Plot
+positive_dest_depr_plot <- ggplot(
+  median_summary,
+  aes(x = DateCode, y = Gap, group = 1, color = "Gap")
+) +
+  geom_line(size = 1.2) +
+  geom_point(size = 3) +
+  geom_text(
+    aes(label = paste0(round(Gap, 1), "%")),
+    nudge_y = 0.30,
+    size = 4,
+    check_overlap = TRUE
+  ) +
+  scale_x_discrete(
+    limits = year_levels
+  ) +
+  scale_y_continuous(
+    limits = c(0, 5),
+    breaks = seq(0, 5, 1),
+    labels = function(x) paste0(x, "%")
+  ) +
+  scale_color_manual(
+    values = cbPalette,
+    labels = "Deprivation gap",
+    name = NULL
+  ) +
+  labs(
+    title = "School Leaver Positive Dest. - Deprivation Gap (%)",
+    x = "\nAcademic Period",
+    y = "% gap\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    legend.title = element_blank(),
+    strip.text = element_text(face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1)
+  )
+
+# Show plot
+positive_dest_depr_plot
+
+# Save plot
+ggsave(
+  here("Outputs", "Positive_dest_deprivation_gap_Glasgow.jpg"),
+  positive_dest_depr_plot,
+  width = 12,
+  height = 8,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd SOCEQ3}
+
+# Set indicators metadata
+DMNCD <- "SOCEQ"
+UNIT <- "Percentage"
+INDCD <- "SOCEQ3"
+
+# Prepare data
+positive_dest_depr_output <- median_summary %>%
+  mutate(
+    YEAR = as.numeric(str_sub(DateCode, 1, 4)) + 1,
+    VALUE = Gap,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    YEAR,
+    VALUE,
+    LA
+  )
+
+# Flag real years
+real_years <- positive_dest_depr_output$YEAR
+
+# Complete coverage period and impute missing years
+positive_dest_depr_output <- positive_dest_depr_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Add metadata
+positive_dest_depr_output <- positive_dest_depr_output %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      as.numeric(YEAR) %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "positive_dest_depr_output"
+)
+
+# View final output
+print(positive_dest_depr_output)
+
+```
+
+# Health Indicators
+## a. Healthy life expectancy at birth
+
+NRS - SG Data for this indicator can be downloaded from: https://www.nrscotland.gov.uk/publications/healthy-life-expectancy-2022-2024/# 
+
+This dataset contains the healthy life expectancy by age group, sex and LA in Scotland from 2013/15 to 2022/24. 
+
+We also use mid-year population estimates from NRS to produce a weighted healthy life expectancy figure for Glasgow  at birth for all people. From this dataset we use the population of age 0 to approximate births each year.
+The mid-year population estimates data from 1981 to 2025 can be downloaded from: https://www.nrscotland.gov.uk/publications/population-estimates-time-series-data/ 
+
+### Data Loading & Cleaning
+Here we load the .csv file downloaded. 
+
+```{r healthy life expectancy data loading}
+
+# Load healthy life expectancy data for Glasgow
+hle <- read_excel(
+  here(
+    "Data",
+    "Scottish Government",
+    "Healthy Life Expectancy",
+    "healthy-life-expectancy-22-24-data.xlsx"
+  ),
+  sheet = "Table 2", skip = 3
+)
+
+# Load healthy life expectancy data for Scotland
+hle_scot <- read_excel(
+  here(
+    "Data",
+    "Scottish Government",
+    "Healthy Life Expectancy",
+    "healthy-life-expectancy-22-24-data.xlsx"
+  ),
+  sheet = "Table 1", skip = 3
+)
+
+# Load population estimates data
+pop <- read_excel(
+  here(
+    "Data",
+    "Scottish Government",
+    "Healthy Life Expectancy",
+    "mid-year-population-estimates-time-series-data.xlsx"),
+  sheet = "Table 1", 
+  skip = 4
+  )
+
+# Filter Glasgow HLE at birth
+hle_glasgow_birth <- hle %>%
+  filter(
+    `Area name` == "Glasgow City",
+    Sex %in% c("Males", "Females"),
+    `Age group` == "<1"
+  )
+
+# Filter Scotland HLE at birth
+hle_scot_birth <- hle_scot %>%
+  filter(
+    `Area name` == "Scotland",
+    Sex %in% c("Males", "Females"),
+    `Age group` == "<1"
+  )
+
+# Combine Glasgow and Scotland HLE data
+hle_birth <- bind_rows(
+  hle_glasgow_birth,
+  hle_scot_birth
+  )
+
+# Prepare population weights using age 0 population as proxy for births
+pop_birth <- pop %>%
+  filter(
+    `Area name` %in% c("Glasgow City", "Scotland"),
+    Sex %in% c("Males", "Females")
+  ) %>%
+  transmute(
+    `Area name`,
+    Sex,
+    Year,
+    Pop0 = `0`
+  )
+
+# Create matching 3-year population periods
+pop_birth_period <- pop_birth %>%
+  arrange(`Area name`, Sex, Year) %>%
+  group_by(`Area name`, Sex) %>%
+  mutate(
+    Period = paste0(Year, " to ", Year + 2),
+    Pop0 = (Pop0 + lead(Pop0) + lead(Pop0, 2)) / 3
+  ) %>%
+  filter(!is.na(Pop0)) %>%
+  ungroup()
+
+```
+
+### Calculate healthy life expectancy at birth indicator for Glasgow & Scotland
+Here we calculate the healthy life expectancy at birth indicator for Glasgow & Scotland as a whole. For this, we use male and female populations at age 0 for each year as weights. The final figure is the healthy life expectancy at birth for both males and females in Glasgow. 
+
+Since the NRS data has 3-year rolling averages, we use the end year of each period to move to annual healthy life expectancy values (e.g., period 2014 to 2016 is year 2016). 
+
+```{r calculate Glasgow Scotland healthy life expectancy}
+
+# Join HLE and pop data and calculate HLE
+hle_birth_all <- hle_birth %>%
+  left_join(
+    pop_birth_period,
+    by = c("Area name", "Sex", "Period")
+  ) %>%
+  group_by(`Area name`, Period) %>%
+  summarise(
+    HLE = weighted.mean(
+      `Healthy life expectancy`,
+      Pop0
+    ),
+    .groups = "drop"
+  ) %>%
+  mutate(
+    HLE = round(HLE, 2)
+  )
+
+# Use the ending year to move from 3-year rolling averages to annual values
+hle_birth_year <- hle_birth_all %>%
+  mutate(
+    Year = as.integer(str_extract(Period, "\\d{4}$"))
+  ) %>%
+  select(
+    `Area name`,
+    Year,
+    HLE
+  )
+
+# Show table
+datatable(
+  hle_birth_year %>%
+    arrange(`Area name`, Year),
+  rownames = FALSE,
+  colnames = c(
+    "Area",
+    "Year",
+    "Healthy life expectancy"
+  ),
+  options = list(
+    pageLength = 10,
+    autoWidth = TRUE
+  ),
+  caption = "Healthy life expectancy at birth (Male & Female): Glasgow City and Scotland"
+  )
+
+```
+
+### Plot healthy life expectancy indicator
+Here we plot the healthy life expectancy indicator for Glasgow & Scotland
+
+```{r plot healthy life expectancy Glasgow Scotland}
+# Colour palette
+cbPalette <- c(
+  "Glasgow City" = "#0072B2",
+  "Scotland" = "#D55E00"
+  )
+
+# Font size
+base_font_size <- 16
+
+# Plot
+hle_birth_plot <- ggplot(
+  hle_birth_year,
+  aes(
+    x = factor(Year),
+    y = HLE,
+    group = `Area name`,
+    color = `Area name`
+  )
+) +
+  geom_line(
+    size = 1.2
+  ) +
+  geom_point(
+    size = 3
+  ) +
+  geom_text(
+    aes(
+      label = HLE,
+      vjust = ifelse(`Area name` == "Glasgow City", 1.8, -0.8)
+    ),
+    size = 4,
+    check_overlap = TRUE
+  ) +
+  scale_x_discrete(
+    limits = as.character(2015:2024)
+  ) +
+  scale_y_continuous(
+    limits = c(40, 100),
+    breaks = seq(40, 100, 10),
+    labels = number_format(accuracy = 1)
+  ) +
+  scale_color_manual(
+    values = cbPalette,
+    name = NULL
+  ) +
+  labs(
+    title = "Healthy Life Expectancy at Birth",
+    subtitle = "Glasgow City vs Scotland (three-year rolling estimates)",
+    x = "\nYear (end of estimate period)",
+    y = "Healthy life expectancy (years)\n"
+  ) +
+  theme_minimal(
+    base_size = base_font_size
+  ) +
+  theme(
+    legend.position = "bottom",
+    legend.title = element_blank(),
+    axis.text.x = element_text(
+      angle = 45,
+      hjust = 1
+    )
+  )
+
+# Show plot
+hle_birth_plot
+
+# Save plot
+ggsave(
+  here(
+    "Outputs",
+    "Healthy_life_expectancy_birth_Glasgow_Scotland.jpg"
+  ),
+  hle_birth_plot,
+  width = 12,
+  height = 8,
+  units = "in",
+  dpi = 300
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd HLTH6}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Years"
+INDCD <- "HLTH6"
+
+# Prepare data
+hle_birth_output <- hle_birth_year %>%
+  filter(
+    `Area name` == "Glasgow City"
+  ) %>%
+  mutate(
+    YEAR = as.character(Year),
+    VALUE = as.numeric(HLE),
+    LA = as.character(`Area name`)
+  ) %>%
+  select(
+    YEAR,
+    VALUE,
+    LA
+  )
+
+# Add missing years and interpolate/extrapolate
+hle_birth_output <- hle_birth_output %>%
+  tidyr::complete(
+    LA,
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  group_by(LA) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Flag real years
+real_years <- hle_birth_year %>%
+  filter(`Area name` == "Glasgow City") %>%
+  pull(Year) %>%
+  as.character()
+
+# Add metadata
+hle_birth_output <- hle_birth_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "hle_birth_output"
+)
+
+# View final output
+print(hle_birth_output)
+
+```
+
+# Combine all outputs in one file
+Here we combine all SG indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+      }
+    ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SG_Indicators_Glasgow.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SG_Indicators_Glasgow_Real_Only.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+

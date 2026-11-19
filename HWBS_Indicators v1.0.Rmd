@@ -1,0 +1,2365 @@
+---
+title: "HWBS_Indicators"
+author: "Michail Georgiou"
+date: "2025-10-30"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from the Health and Wellbeing Survey (HWBS). The HWBS is conducted every three years since 2008. Raw data is currently not available for the HWBS. Here we use data from published reports. 
+
+Published reports, which also include figures for earlier years, are currently available here: 
+
+  *  1. "NHS Greater Glasgow and Clyde 2014/15 health and wellbeing survey Glasgow City HSCP final report" --> https://www.stor.scot.nhs.uk/entities/publication/155a31fb-9bc6-4ea9-af96-21dd474753fa 
+  
+  *  2. "NHS Greater Glasgow and Clyde 2017/18 adult health and wellbeing survey: Glasgow City HSCP Final Report" --> https://www.stor.scot.nhs.uk/entities/publication/4a7e5a05-3a30-4ce7-80d7-67082adf1b85
+  
+  *  3. "NHS Greater Glasgow and Clyde 2022/23 adult health and wellbeing survey: Glasgow City report" --> https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from the HWBS are:
+
+*  1. Health:
+  
+  *  a. Percentage of people with a positive perception of local NHS GP/Doctor services.
+  *  b. Gap in the percentage of people with a positive perception of local NHS GP/Doctor services between the bottom 15% deprived areas and other areas in Glasgow. (!NOT INCLUDED IN DD, BUT STILL PRODUCED HERE!)
+  *  c. Percentage of people in Glasgow with a positive view of their physical wellbeing. (!NOT INCLUDED IN DD, BUT STILL PRODUCED HERE!)
+  *  d. Percentage of people in Glasgow with a positive view of their mental/emotional wellbeing. (!NOT INCLUDED IN DD, BUT STILL PRODUCED HERE!)
+  *  e. Gap in the percentage of people with a positive view of their mental/emotional wellbeing between the bottom 15% deprived areas and other areas in Glasgow. (!NOT INCLUDED IN DD, BUT STILL PRODUCED HERE!)
+  *  f. Percentage of people with a  long-term health condition or illness in Glasgow.
+  *  g. Percentage of people with depression or severe psychological distress (WEMWBS score of 44 or less) in Glasgow.
+  
+*  2. Social Equity:
+  
+  *  a. Gap in the percentage of people with a positive view of their physical wellbeing between the bottom 15% deprived areas and other areas of Glasgow. (!NOT INCLUDED IN DD, BUT STILL PRODUCED HERE!)
+  *  b. Gap of people who experienced any event of food insecurity over the last 12 months between the bottom 15% deprived and other areas of Glasgow
+  *  c. Gap in percentage of adults with a long-term health condition/illness between most deprived 15% and other areas of Glasgow.
+
+*  3. Food:
+  
+  *  a. Percentage of people who experienced any event of food insecurity over the last 12 months.
+  *  b. Percentage of people who were unable to eat healthy and nutritious food because of a lack of money or other resources in the last 12 months 
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven, janitor,imputeTS, openxlsx)
+
+```
+
+# Health Indicators
+## a. Percentage of people with a positive perception of local NHS GP/Doctor services
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 4.17: Proportion with a Positive Perception of Local GP/Doctor – 2017/18 and 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. We use numbers for all Glasgow City.
+
+We manually create a .csv which we then load here. 
+
+### Load data and produce table
+
+```{r load gp perc data, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("HWBS_Indicators v1.0.rmd")
+
+# Load Positive GP Percepetions file
+gp_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "GP_quality_perceptions_2017_2023.csv"))
+
+# Produce table for "All Glasgow"
+gp_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of Positive Quality GP Perceptions (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "Positive Quality GP Perceptions (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd HLTH1}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH1"
+
+# Prepare data 
+gp_perc_output <- gp_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+      ),
+    VALUE = Positive_GP_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+gp_perc_output <- gp_perc_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+gp_perc_output <- gp_perc_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- c("2018", "2023")
+
+# Add metadata
+gp_perc_output <- gp_perc_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "gp_perc_output"
+  )
+
+# View final output
+print(gp_perc_output)
+
+```
+
+### Plot positive quality perceptions of local NHS GP/Doctor services indicator
+Here we produce a plot of the percentage of people with a positive perception on the quality of their local GP/doctor services in Glasgow (all areas). 
+
+```{r plot gp perc all Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+bar_color <- "#009E73"
+
+# Prepare data
+plot_data <- gp_perc %>%
+  filter(Deprivation_Category == "All Glasgow")
+
+# Bar plot
+plot_gp_bar <- ggplot(plot_data, aes(x = Year, y = Positive_GP_Perc)) +
+  geom_col(fill = bar_color, width = 0.2) +
+  geom_text(aes(label = paste0(round(Positive_GP_Perc, 1), "%")),
+            vjust = -0.5, size = 8) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, max(plot_data$Positive_GP_Perc) * 1.2)
+  ) +
+  labs(
+    title = "Percentage of People with Positive Quality GP/Doctor Perception (All Glasgow)",
+    x = "\nYear",
+    y = "% of Positive Perception\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_gp_bar)
+
+# Save plot
+ggsave(
+  "Outputs/positive_gp_perception_all_glasgow_bar.jpg",
+  plot_gp_bar,
+  width = 20, height = 12, units = "in", dpi = 300
+)
+
+```
+
+## b. Gap between bottom 15% deprived areas and Other Areas in the percentage of people with a positive perception of local NHS GP/Doctor services (!NOT USED IN DD!)
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 4.17: Proportion with a Positive Perception of Local GP/Doctor – 2017/18 and 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. Here we use numbers for "bottom 15%" deprived areas vs "Other Areas" in Glasgow. We then calculate the gap between the two groups. 
+
+We use the same .csv file as in the indicator above. 
+
+### Load data and produce table
+Here we load the data again for clarity.
+
+```{r load gp perc bottom 15 data, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("HWBS_Indicators.rmd")
+
+# Load Positive GP Percepetions file
+gp_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "GP_quality_perceptions_2017_2023.csv"))
+
+# Reshape deprivation category to column
+gp_perc_long <- gp_perc %>%
+  select(Year, Deprivation_Category, Positive_GP_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Positive_GP_Perc)
+
+# Calculate the gap between "Other Areas" and "Bottom 15%"
+gp_perc_long <- gp_perc_long %>%
+  mutate(Gap = `Other Areas` - `Bottom 15%`) %>%
+  select(-`All Glasgow`)
+
+# Produce table for "Bottom 15%" vs "Other Areas"
+gp_perc_long %>%
+  kable(
+    caption = "Gap in Positive GP Perceptions: Bottom 15% vs Other Areas",
+    digits = 1,
+    col.names = c("Year", "Bottom 15%", "Other Areas", "Gap"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd SOCEQ2}
+
+# Set indicators metadata
+DMNCD <- "SOCEQ"
+UNIT <- "Percentage"
+INDCD <- "SOCEQ2"
+
+# Prepare Glasgow gap data
+gp_gap_output <- gp_perc_long %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+      ),
+    VALUE = Gap
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+gp_gap_output <- gp_gap_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+gp_gap_output <- gp_gap_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- c("2018", "2023")
+
+# Add metadata
+gp_gap_output <- gp_gap_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "gp_gap_output"
+#   )
+
+# View final output
+# print(gp_gap_output)
+
+```
+
+### Plot gap in positive quality perceptions of local NHS GP/Doctor services indicator (bottom 15% deprived areas vs Other Areas)
+Here we produce a plot of the gap in the percentage of people with a positive perception on the quality of their local GP/doctor services in Glasgow (bottom 15% deprived areas vs other areas). 
+
+```{r plot gp perc bottom 15, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Prepare data
+gp_perc_long <- gp_perc %>%
+  select(Year, Deprivation_Category, Positive_GP_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Positive_GP_Perc) %>%
+  mutate(Gap = `Other Areas` - `Bottom 15%`) %>%
+  pivot_longer(cols = c(`Bottom 15%`, `Other Areas`, Gap),
+               names_to = "Category",
+               values_to = "Value")
+
+# Set colours and font
+bar_colors <- c("Bottom 15%" = "darkred",
+                "Other Areas" = "steelblue",
+                "Gap" = "darkgreen")
+
+base_font_size <- 26
+
+# Plot
+plot_gp <- ggplot(gp_perc_long, aes(x = Year, y = Value, fill = Category)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = paste0(round(Value, 1), "%")),
+    position = position_dodge(width = 0.7),
+    vjust = -0.5,
+    size = 7
+  ) +
+  scale_fill_manual(values = bar_colors, name = "Category") +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, max(gp_perc_long$Value) * 1.25)
+  ) +
+  labs(
+    title = "Gap in Positive GP Perception",
+    subtitle = "Bottom 15% Deprived vs Other Areas",
+    x = "\nYear",
+    y = "% Positive Perception\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "top",
+    legend.title = element_text(size = 22),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_gp)
+
+# Save plot
+ggsave(
+  "Outputs/positive_gp_perception_bottom_15_bar.jpg",
+  plot_gp,
+  width = 20, height = 12, units = "in", dpi = 600
+)
+
+```
+
+## c. Percentage of people in Glasgow with a positive view of their physical wellbeing (All Glasgow) (REMOVED FROM DD)
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.5: Trends for Positive View of Physical Wellbeing 2008 to 2022/23". This covers 3-year periods from 2008 to 2022/23. We use numbers for all Glasgow City.
+
+We manually create a .csv which we then load here. 
+
+### Load data and produce table
+
+```{r load pos phys wb data}
+
+# Load Positive View of Physical Wellbeing Data
+pos_phys_wb_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Positive_Phys_Wellbeing_2008_2023.csv"))
+
+# Produce table for "All Glasgow"
+pos_phys_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of People with Positive View on their Physical Wellbeing (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "Positive View on Physical Wellbeing (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd HLTH2}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH2"
+
+# Prepare data 
+pos_phys_wb_output <- pos_phys_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2008"    ~ "2008",
+      Year == "2011"    ~ "2011",
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Positive_Wellbeing_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+pos_phys_wb_output <- pos_phys_wb_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+pos_phys_wb_output <- pos_phys_wb_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- c("2015", "2018", "2023")
+
+# Add metadata
+pos_phys_wb_output <- pos_phys_wb_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Reduce dataset to 2015 and after
+pos_phys_wb_output <- pos_phys_wb_output %>%
+  filter(YEAR >= 2015)
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "pos_phys_wb_output"
+#   )
+# 
+# # View final output
+# print(pos_phys_wb_output)
+
+```
+
+### Plot positive physical wellbeing indicator (All Glasgow)
+Here we produce a plot of the percentage of people with a positive view of their physical wellbeing in Glasgow (all areas). 
+
+```{r plot pos phys wb glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+cbPalette <- c("#009E73") 
+
+# Prepare data
+plot_data <- pos_phys_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow")
+
+# Plot
+plot_pos_phys_wb_perc <- ggplot(plot_data, aes(x = Year, y = Positive_Wellbeing_Perc, group = 1)) +
+  geom_line(color = cbPalette[1], size = 1.5) +
+  geom_point(color = cbPalette[1], size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(Positive_Wellbeing_Perc, 1), "%")),
+    size = 8,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(60, 100)
+  ) +
+  labs(
+    title = "Percentage of People with Positive View of their Physical Wellbeing (All Glasgow)",
+    x = "\nFinancial Year",
+    y = "% of People with Positive View of their Physical Wellbeing\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_pos_phys_wb_perc)
+
+# Save plot
+ggsave(
+  "Outputs/positive_phys_wb_all_glasgow.jpg",
+  plot_pos_phys_wb_perc,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+## d. Percentage of people in Glasgow with a positive view of their mental/emotional wellbeing (NOT IN DD)
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.6: Trends for Positive View of Mental/Emotional Wellbeing 2008 to 2022/23". This covers 3-year periods from 2008 to 2022/23. We use numbers for all Glasgow City.
+
+We manually create a .csv which we then load here. 
+
+### Load data and produce table
+
+```{r load pos mental wb data}
+
+# Load Positive View of Mental Wellbeing Data
+pos_mental_wb_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Positive_Mental_Wellbeing_2008_2023.csv"))
+
+# Produce table for "All Glasgow"
+pos_mental_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of People with Positive View on their Mental Wellbeing (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "Positive View on Mental Wellbeing (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd HLTH4}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH4"
+
+# Prepare data 
+pos_mental_wb_output <- pos_mental_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2008"    ~ "2008",
+      Year == "2011"    ~ "2011",
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Positive_Wellbeing_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+pos_mental_wb_output <- pos_mental_wb_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+pos_mental_wb_output <- pos_mental_wb_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- c("2015", "2018", "2023")
+
+# Add metadata
+pos_mental_wb_output <- pos_mental_wb_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Reduce dataset to 2015 and after
+pos_mental_wb_output <- pos_mental_wb_output %>%
+  filter(YEAR >= 2015)
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "pos_mental_wb_output"
+#   )
+# 
+# # View final output
+# print(pos_mental_wb_output)
+
+```
+
+### Plot positive mental wellbeing indicator (All Glasgow)
+Here we produce a plot of the percentage of people with a positive view of their mental wellbeing in Glasgow (all areas). 
+
+```{r plot pos mental wb glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+cbPalette <- c("#009E73") 
+
+# Prepare data
+plot_data <- pos_mental_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow")
+
+# Plot
+plot_pos_mental_wb_perc <- ggplot(plot_data, aes(x = Year, y = Positive_Wellbeing_Perc, group = 1)) +
+  geom_line(color = cbPalette[1], size = 1.5) +
+  geom_point(color = cbPalette[1], size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(Positive_Wellbeing_Perc, 1), "%")),
+    size = 8,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(60, 100)
+  ) +
+  labs(
+    title = "Percentage of People with Positive View of their Mental Wellbeing (All Glasgow)",
+    x = "\nFinancial Year",
+    y = "% of People with Positive View of their Mental Wellbeing\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_pos_mental_wb_perc)
+
+# Save plot
+ggsave(
+  "Outputs/positive_mental_wb_all_glasgow.jpg",
+  plot_pos_mental_wb_perc,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+## e. Gap in the percentage of people with a positive view of their mental/emotional wellbeing between the bottom 15% deprived areas and other areas in Glasgow (REMOVED FROM DD)
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.6: Trends for Positive View of Mental/Emotional Wellbeing 2008 to 2022/23". This covers 3-year periods from 2008 to 2022/23. We use numbers for the "bottom 15%" deprived areas in Glasgow here. We then calculate the gap between the two groups.
+
+We use the same .csv file as in the indicator above. 
+
+### Load data and produce table
+Here we load the data again for clarity.
+
+```{r load pos mental wb bottom 15 data}
+
+# Load Positive View of Mental Wellbeing Data
+pos_mental_wb_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Positive_Mental_Wellbeing_2008_2023.csv"))
+
+# Reshape deprivation category to columns
+pos_mental_wb_perc_long <- pos_mental_wb_perc %>%
+  select(Year, Deprivation_Category, Positive_Wellbeing_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Positive_Wellbeing_Perc)
+
+# Calculate the gap between "Other Areas" and "Bottom 15%"
+pos_mental_wb_perc_long <- pos_mental_wb_perc_long %>%
+  mutate(Gap = `Other Areas` - `Bottom 15%`) %>%
+  select(-`All Glasgow`)
+
+# Produce table for "Bottom 15%" vs "Other Areas"
+pos_mental_wb_perc_long %>%
+  kable(
+    caption = "Gap in the Percentage of People with Positive View on their Mental Wellbeing: Bottom 15% vs Other Areas",
+    digits = 1,
+    col.names = c("Year", "Bottom 15%", "Other Areas", "Gap"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years at the start and end of the series, we use linear extrapolation based on the trend of the first/last 3 years available with real values. 
+
+**Notes: Imputed values not used in the Digital Doughnut, but still produced**
+
+```{r produce csv dd HLTH5}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH5"
+
+# Prepare Glasgow gap data
+pos_mental_gap_output <- pos_mental_wb_perc_long %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2008"    ~ "2008",
+      Year == "2011"    ~ "2011",
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Gap
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+pos_mental_gap_output <- pos_mental_gap_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+pos_mental_gap_output <- pos_mental_gap_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- c("2008", "2011", "2015", "2018", "2023")
+
+# Add metadata
+pos_mental_gap_output <- pos_mental_gap_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Reduce dataset to 2015 and after
+pos_mental_gap_output <- pos_mental_gap_output %>%
+  filter(YEAR >= 2015)
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "pos_mental_gap_output"
+#   )
+# 
+# # View final output
+# print(pos_mental_gap_output)
+
+```
+
+### Plot positive mental wellbeing indicator (Bottom 15% deprived areas vs Other Areas)
+Here we produce a plot of gap in the percentage of people with a positive view of their mental wellbeing between the "bottom 15%" deprived areas and other areas in Glasgow. 
+
+```{r plot pos mental wb bottom 15 glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colours
+base_font_size <- 26
+cbPalette <- c("darkred", "darkblue", "darkgreen")  
+
+# Prepare data
+plot_data_long <- pos_mental_wb_perc_long %>%
+  pivot_longer(
+    cols = c(`Bottom 15%`, `Other Areas`, Gap),
+    names_to = "Category",
+    values_to = "Value"
+  )
+
+# Plot
+plot_pos_mental_wb_comparison <- ggplot(plot_data_long, aes(x = Year, y = Value, color = Category, group = Category)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(Value, 1), "%")),
+    size = 7,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_color_manual(values = cbPalette) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Gap in Percentage of People with Positive View of their Mental Wellbeing",
+    subtitle = "Bottom 15% Deprived vs Other Areas",
+    x = "\nFinancial Year",
+    y = "% of People with Positive View of their Mental Wellbeing\n",
+    color = "Category"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_pos_mental_wb_comparison)
+
+# Save plot
+ggsave(
+  "Outputs/positive_mental_wb_bottom_15_glasgow.jpg",
+  plot_pos_mental_wb_comparison,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+## f. Percentage of adults with a  long-term health condition or illness
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.12: Proportion with a Limiting Long-Term Condition or Illness 2008 to 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. We use numbers for all Glasgow City here.
+
+We manually create a .csv which we then load here. 
+
+### Load data and produce table
+
+```{r load longterm cond perc data, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("HWBS_Indicators.rmd")
+
+# Load Long-term Conditions file
+lgt_cond_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Long-term_Conditions_2008_2023.csv"))
+
+# Produce table for "All Glasgow"
+lgt_cond_perc %>%
+  filter(
+    Deprivation_Category == "All Glasgow",
+    Year %in% c("2014/15", "2017/18", "2022/23")
+  ) %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of People with Long-term Conditions or Illness (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "People with Long-term Conditions or Illness (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd HLTH2 lgt cond}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH2"
+
+# Prepare data
+lgt_cond_perc_output <- lgt_cond_perc %>%
+  filter(
+    Deprivation_Category == "All Glasgow",
+    Year %in% c("2014/15", "2017/18", "2022/23")
+  ) %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Long_Term_Conditions_Perc
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+  )
+
+# Add missing years and interpolate/extrapolate
+lgt_cond_perc_output <- lgt_cond_perc_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+lgt_cond_perc_output <- lgt_cond_perc_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Flag real years
+real_years <- c("2015", "2018", "2023")
+
+# Add metadata
+lgt_cond_perc_output <- lgt_cond_perc_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "lgt_cond_perc_output"
+)
+
+# View final output
+print(lgt_cond_perc_output)
+
+```
+
+### Plot percentage of adults with a  long-term health condition or illness
+Here we produce a plot of the percentage of people with a long-term health condition or illness in Glasgow (all areas). 
+
+```{r plot lgt cond perc all Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+bar_color <- "#009E73"
+
+# Prepare data
+plot_data <- lgt_cond_perc %>%
+  filter(
+    Deprivation_Category == "All Glasgow",
+    Year %in% c("2014/15", "2017/18", "2022/23")
+  )
+
+# Bar plot
+plot_lgt_cond_bar <- ggplot(plot_data, aes(x = Year, y = Long_Term_Conditions_Perc)) +
+  geom_col(fill = bar_color, width = 0.2) +
+  geom_text(aes(label = paste0(round(Long_Term_Conditions_Perc, 1), "%")),
+            vjust = -0.5, size = 8) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, max(plot_data$Long_Term_Conditions_Perc) * 1.2)
+  ) +
+  labs(
+    title = "Percentage of People with a Long-term Health Condition or Illness (All Glasgow)",
+    x = "\nYear",
+    y = "% with Long-term Condition or Illness\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_lgt_cond_bar)
+
+# Save plot
+ggsave(
+  "Outputs/longterm_condition_perception_all_glasgow_bar.jpg",
+  plot_lgt_cond_bar,
+  width = 20,
+  height = 12,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+## g. Percentage of people with depression or severe psychological distress (WEMWBS score of 44 or less) in Glasgow. 
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.16: Proportion with WEMWBS Scores Indicating Depression by Age, Deprivation and Limiting Conditions". This covers 2022/23. We use numbers for all Glasgow City.
+
+The data in this figure correspond to WEMWBS of 44 or below. 
+
+We manually create a .csv which we then load here. 
+
+To calculate the series for this indicator we convert our old measure of '% positive view of mental health' (health indicator d) to '% with negative view of MH' (100 - d indicator), and then adjust to the WEMWBS 2022/23 figure. This is a similar approach to the one used for the energy indicators from Home Analytics data. 
+
+### Load data and produce table
+
+```{r load wemwbs data}
+
+# Load WEMWBS Data
+wemwbs_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "WEMWBS_2023.csv"))
+
+# Produce table for Glasgow
+wemwbs_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of People with WEMWBS Score of 44 or Below (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "WEMWBS Score of 44 or Below (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut.
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+The historical series is based on the percentage of people with a negative view of their mental wellbeing (100 - Positive_Wellbeing_Perc) and is calibrated to the observed WEMWBS score of 44 or below value for 2022/23.
+
+```{r produce csv dd HLTH4 wemwbs, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set indicators metadata
+DMNCD <- "HLTH"
+UNIT <- "Percentage"
+INDCD <- "HLTH4"
+
+# Prepare data 
+wemwbs_output <- pos_mental_wb_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2008"    ~ "2008",
+      Year == "2011"    ~ "2011",
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = 100 - Positive_Wellbeing_Perc
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+  )
+
+# Add missing years and interpolate/extrapolate
+wemwbs_output <- wemwbs_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+wemwbs_output <- wemwbs_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Flag real years
+real_years <- as.character(2015:2023)
+
+# Get the WEMWBS 2022/23 benchmark for Glasgow
+wemwbs_2023_value <- wemwbs_perc %>%
+  filter(
+    Year == "2022/23",
+    Deprivation_Category == "All Glasgow"
+  ) %>%
+  pull(WEMWBS_Under44_Perc)
+
+# Get the 2023 value from the historical series
+series_2023_value <- wemwbs_output %>%
+  filter(YEAR == "2023") %>%
+  pull(VALUE)
+
+# Calculate the calibration factor
+adjustment_factor <- wemwbs_2023_value / series_2023_value
+
+# Apply the calibration factor to the whole series
+wemwbs_output <- wemwbs_output %>%
+  mutate(
+    VALUE = VALUE * adjustment_factor
+  )
+
+# Constrain calibrated percentages between 0,100
+wemwbs_output <- wemwbs_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Add metadata
+wemwbs_output <- wemwbs_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Reduce dataset to 2015 and after
+wemwbs_output <- wemwbs_output %>%
+  filter(YEAR >= 2015)
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "wemwbs_output"
+  )
+
+# View final output
+print(wemwbs_output)
+
+```
+
+### Plot WEMWBS indicator (All Glasgow)
+
+Here we produce a plot of the percentage of people with a WEMWBS score of 44 or below in Glasgow (all areas).
+
+```{r plot wemwbs, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+cbPalette <- c("#009E73") 
+
+# Prepare data
+plot_data <- wemwbs_output %>%
+  mutate(
+    Year = YEAR,
+    WEMWBS_Under44_Perc = round(VALUE, 0)
+  )
+
+# Plot
+plot_wemwbs_perc <- ggplot(
+  plot_data,
+  aes(
+    x = Year,
+    y = WEMWBS_Under44_Perc,
+    group = 1
+  )
+) +
+  geom_line(color = cbPalette[1], size = 1.5) +
+  geom_point(color = cbPalette[1], size = 3) +
+  geom_text_repel(
+    aes(
+      label = paste0(
+        round(WEMWBS_Under44_Perc, 0),
+        "%"
+      )
+    ),
+    size = 8,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 0), "%"),
+    limits = c(0, 40)
+  ) +
+  labs(
+    title = "Percentage of People with WEMWBS Score of 44 or Below (Glasgow)",
+    x = "\nFinancial Year",
+    y = "% of People with WEMWBS Score of 44 or Below\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_wemwbs_perc)
+
+# Save plot
+ggsave(
+  "Outputs/wemwbs_under44_all_glasgow.jpg",
+  plot_wemwbs_perc,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+# Social Equity Indicators
+## a. Gap between bottom 15% deprived areas and Other Areas in the percentage of people in Glasgow with a positive view of their physical wellbeing (bottom 15% deprived areas) (REMOVED FROM DD)
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.5: Trends for Positive View of Physical Wellbeing 2008 to 2022/23". This covers 3-year periods from 2008 to 2022/23. We use numbers for the "bottom 15%" deprived areas in Glasgow here. We then calculate the gap between the two groups 
+
+We use the same .csv file as in the indicator above. 
+
+### Load data and produce table
+Here we load the data again for clarity.
+
+```{r load pos phys wb bottom 15 data}
+
+# Load Positive View of Physical Wellbeing Data
+pos_phys_wb_perc <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Positive_Phys_Wellbeing_2008_2023.csv"))
+
+# Reshape deprivation category to columns
+pos_phys_wb_perc_long <- pos_phys_wb_perc %>%
+  select(Year, Deprivation_Category, Positive_Wellbeing_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Positive_Wellbeing_Perc)
+
+# Calculate the gap between "Other Areas" and "Bottom 15%"
+pos_phys_wb_perc_long <- pos_phys_wb_perc_long %>%
+  mutate(Gap = `Other Areas` - `Bottom 15%`) %>%
+  select(-`All Glasgow`)
+
+# Produce table for "Bottom 15%" vs "Other Areas"
+pos_phys_wb_perc_long %>%
+  kable(
+    caption = "Gap in the Percentage of People with Positive View on their Physical Wellbeing: Bottom 15% vs Other Areas",
+    digits = 1,
+    col.names = c("Year", "Bottom 15%", "Other Areas", "Gap"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT IN DIGITAL DOUGHNUT)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd SOCEQ2 pos ph wb}
+
+# Set indicators metadata
+DMNCD <- "SOCEQ"
+UNIT <- "Percentage"
+INDCD <- "SOCEQ2"
+
+# Prepare data
+pos_phys_gap_output <- pos_phys_wb_perc_long %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2008"    ~ "2008",
+      Year == "2011"    ~ "2011",
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Gap
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+pos_phys_gap_output <- pos_phys_gap_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+pos_phys_gap_output <- pos_phys_gap_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed years
+real_years <- c("2008", "2011", "2015", "2018", "2023")
+
+# Add metadata
+pos_phys_gap_output <- pos_phys_gap_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Reduce dataset to 2015 and after
+pos_phys_gap_output <- pos_phys_gap_output %>%
+  filter(YEAR >= 2015)
+
+# # Store final output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "pos_phys_gap_output"
+# )
+# 
+# # View final output
+# print(pos_phys_gap_output)
+
+```
+
+### Plot positive physical wellbeing indicator (Bottom 15% deprived areas vs Other Areas)
+Here we produce a plot of the gap in the percentage of people with a positive view of their physical wellbeing between the "bottom 15%" deprived areas and other areas in Glasgow.
+
+```{r plot pos phys wb bottom 15 glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Prepare data
+plot_data_long <- pos_phys_wb_perc_long %>%
+  pivot_longer(
+    cols = c(`Bottom 15%`, `Other Areas`, Gap),
+    names_to = "Category",
+    values_to = "Value"
+  )
+
+# Base font size and colours
+base_font_size <- 26
+cbPalette <- c("darkred", "darkblue", "darkgreen") 
+
+# Plot
+plot_pos_phys_wb_comparison <- ggplot(plot_data_long, aes(x = Year, y = Value, color = Category, group = Category)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(Value, 1), "%")),
+    size = 7,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_color_manual(values = cbPalette) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Gap in Percentage of People with Positive View of their Physical Wellbeing",
+    subtitle = "Bottom 15% Deprived vs Other Areas",
+    x = "\nFinancial Year",
+    y = "% of People with Positive View of their Physical Wellbeing\n",
+    color = "Category"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_pos_phys_wb_comparison)
+
+# Save plot
+ggsave(
+  "Outputs/positive_phys_wb_bottom_15_glasgow.jpg",
+  plot_pos_phys_wb_comparison,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+## b. Gap in the percentage of people who experienced any event of food insecurity over the last 12 months between the bottom 15% deprived and other areas of Glasgow
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 6.11: Food Insecurity Experience – 2017/18 and 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. We use numbers for "bottom 15%" deprived and "other" areas.
+
+We manually create a .csv which we then load here. 
+
+Answers in the question asked covered the following food insecurity events:
+
+  * 1. You were worried you would run out of food because of a lack of money or other resource
+  * 2. You were unable to eat healthy and nutritious food because of a lack of money or other resources
+  * 3. You ate only a few kinds of food because of a lack of money or other resources
+  * 4. You had to skip a meal because there was not enough money or other resources to get 
+  * 5. You had to skip a meal because there was not enough money or other resources to get food
+  * 6. Your household ran out of food because of a lack of money or other resources
+  * 7. You were hungry but did not eat because there was not enough money or other resources for food 
+  * 8. You went without eating for a whole day because of a lack of money or other resources
+
+### Load data and produce table
+
+```{r load food insecurity data bottom_15, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Load Food Insecurity data
+food_ins_perc <- read.csv(
+  file = here("Data", "Food", "Health and Wellbeing Survey", "Food_Insecurity_2017_2023.csv"))
+
+# Reshape deprivation category to column
+food_ins_perc_long <- food_ins_perc %>%
+  select(Year, Deprivation_Category, Food_Insecurity_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Food_Insecurity_Perc)
+
+# Calculate the gap between "Other Areas" and "Bottom 15%"
+food_ins_perc_long <- food_ins_perc_long %>%
+  mutate(Gap = `Bottom 15%`- `Other Areas`) %>%
+  select(-`All Glasgow`)
+
+# Produce table for "Bottom 15%" vs "Other Areas"
+food_ins_perc_long %>%
+  kable(
+    caption = "Gap in Food Insecurity: Bottom 15% vs Other Areas",
+    digits = 1,
+    col.names = c("Year", "Bottom 15%", "Other Areas", "Gap"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd SOCEQ1}
+
+# Set indicators metadata
+DMNCD <- "SOCEQ"
+UNIT <- "Percentage"
+INDCD <- "SOCEQ1"
+
+# Prepare data
+food_ins_gap_output <- food_ins_perc_long %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Gap
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+food_ins_gap_output <- food_ins_gap_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+food_ins_gap_output <- food_ins_gap_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed years
+real_years <- c("2018", "2023")
+
+# Add metadata
+food_ins_gap_output <- food_ins_gap_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "food_ins_gap_output"
+)
+
+# View final output
+print(food_ins_gap_output)
+
+```
+
+### Plot food insecurity indicator (Bottom 15% deprived areas vs Other Areas)
+Here we produce a plot of the gap in the percentage of people experiencing any event of food insecurity over the last 12 months between the "bottom 15%" deprived areas and other areas in Glasgow.
+
+```{r plot food insecurity bottom 15 glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Prepare data
+food_ins_perc_long <- food_ins_perc %>%
+  select(Year, Deprivation_Category, Food_Insecurity_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Food_Insecurity_Perc) %>%
+  mutate(Gap = `Bottom 15%` - `Other Areas`) %>%
+  pivot_longer(cols = c(`Bottom 15%`, `Other Areas`, Gap),
+               names_to = "Category",
+               values_to = "Value")
+
+# Set colours and font
+bar_colors <- c("Bottom 15%" = "darkred",
+                "Other Areas" = "steelblue",
+                "Gap" = "darkgreen")
+
+base_font_size <- 26
+
+# Plot
+plot_food_ins <- ggplot(food_ins_perc_long, aes(x = Year, y = Value, fill = Category)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = paste0(round(Value, 1), "%")),
+    position = position_dodge(width = 0.7),
+    vjust = -0.5,
+    size = 7
+  ) +
+  scale_fill_manual(values = bar_colors, name = "Deprivation Category:") +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 50)
+  ) +
+  labs(
+    title = "Gap in Food Insecurity in Glasgow",
+    subtitle = "Bottom 15% Deprived vs Other Areas",
+    x = "\nYear",
+    y = "% of People\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "bottom",
+    legend.title = element_text(size = 22),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_food_ins)
+
+# Save plot
+ggsave(
+  "Outputs/food_insecurity_bottom_15_glasgow.jpg",
+  plot_food_ins,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+## C. Gap in percentage of adults with a long-term health condition/illness between most deprived 15% and other areas 
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 2.12: Proportion with a Limiting Long-Term Condition or Illness 2008 to 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. We use numbers for the "bottom 15%" deprived areas in Glasgow here. We then calculate the gap between the two groups 
+
+We use the same .csv file as in the indicator above. 
+
+### Load data and produce table
+Here we load the data again for clarity.
+
+```{r load longterm cond bottom 15 data}
+
+# Load Long-term Conditions file
+lgt_cond_perc_depr_gap <- read.csv(
+  file = here("Data", "Health", "Health and Wellbeing Survey", "Long-term_Conditions_2008_2023.csv"))
+
+# Reshape deprivation category to column
+lgt_cond_perc_depr_gap_long <- lgt_cond_perc_depr_gap %>%
+  select(Year, Deprivation_Category, Long_Term_Conditions_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Long_Term_Conditions_Perc)
+
+# Calculate the gap between "Bottom 15%" and "Other Areas"
+lgt_cond_perc_depr_gap_long <- lgt_cond_perc_depr_gap_long %>%
+  filter(Year %in% c("2014/15", "2017/18", "2022/23")) %>%
+  mutate(Gap = `Bottom 15%` - `Other Areas`) %>%
+  select(-`All Glasgow`)
+
+# Produce table for "Bottom 15%" vs "Other Areas"
+lgt_cond_perc_depr_gap_long %>%
+  kable(
+    caption = "Gap in Long-term Health Conditions or Illness: Bottom 15% vs Other Areas",
+    digits = 1,
+    col.names = c("Year", "Bottom 15%", "Other Areas", "Gap"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd SOCEQ2 longterm cond}
+
+# Set indicators metadata
+DMNCD <- "SOCEQ"
+UNIT <- "Percentage"
+INDCD <- "SOCEQ2"
+
+# Prepare data
+lgt_cond_gap_output <- lgt_cond_perc_depr_gap_long %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2014/15" ~ "2015",
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+    ),
+    VALUE = Gap
+  ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+lgt_cond_gap_output <- lgt_cond_gap_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+lgt_cond_gap_output <- lgt_cond_gap_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed years
+real_years <- c("2015", "2018", "2023")
+
+# Add metadata
+lgt_cond_gap_output <- lgt_cond_gap_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "lgt_cond_gap_output"
+)
+
+# View final output
+print(lgt_cond_gap_output)
+
+```
+
+### Plot gap in percentage of adults with a long-term health condition/illness between most deprived 15% and other areas
+Here we produce a plot of the gap in the percentage of people with a long-term health condition/illness between the "bottom 15%" deprived areas and other areas in Glasgow.
+
+```{r plot longterm cond bottom 15 glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Prepare data
+lgt_cond_perc_depr_gap_long <- lgt_cond_perc_depr_gap %>%
+  select(Year, Deprivation_Category, Long_Term_Conditions_Perc) %>%
+  pivot_wider(names_from = Deprivation_Category, values_from = Long_Term_Conditions_Perc) %>%
+  filter(Year %in% c("2014/15", "2017/18", "2022/23")) %>%
+  mutate(Gap = `Bottom 15%` - `Other Areas`) %>%
+  pivot_longer(cols = c(`Bottom 15%`, `Other Areas`, Gap),
+               names_to = "Category",
+               values_to = "Value")
+
+# Set colours and font
+bar_colors <- c("Bottom 15%" = "darkred",
+                "Other Areas" = "steelblue",
+                "Gap" = "darkgreen")
+
+base_font_size <- 26
+
+# Plot
+plot_lgt_cond <- ggplot(lgt_cond_perc_depr_gap_long, aes(x = Year, y = Value, fill = Category)) +
+  geom_col(position = position_dodge(width = 0.7), width = 0.6) +
+  geom_text(
+    aes(label = paste0(round(Value, 1), "%")),
+    position = position_dodge(width = 0.7),
+    vjust = -0.5,
+    size = 7
+  ) +
+  scale_fill_manual(values = bar_colors, name = "Deprivation Category:") +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 50)
+  ) +
+  labs(
+    title = "Gap in Long-term Health Conditions or Illness in Glasgow",
+    subtitle = "Bottom 15% Deprived vs Other Areas",
+    x = "\nYear",
+    y = "% with Long-term Condition or Illness\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "bottom",
+    legend.title = element_text(size = 22),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_lgt_cond)
+
+# Save plot
+ggsave(
+  "Outputs/longterm_condition_bottom_15_glasgow.jpg",
+  plot_lgt_cond,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+# Food Indicators
+## a. Percentage of people who experienced any event of food insecurity over the last 12 months
+
+HWBS figures for this indicator can be found in the following report 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Figure 6.11: Food Insecurity Experience – 2017/18 and 2022/23". This covers 2017/18 and 2022/23 - question not asked in previous years. We use numbers for all Glasgow City.
+
+We manually create a .csv which we then load here. 
+
+Answers in the question asked covered the following food insecurity events:
+
+  * 1. You were worried you would run out of food because of a lack of money or other resource
+  * 2. You were unable to eat healthy and nutritious food because of a lack of money or other resources
+  * 3. You ate only a few kinds of food because of a lack of money or other resources
+  * 4. You had to skip a meal because there was not enough money or other resources to get 
+  * 5. You had to skip a meal because there was not enough money or other resources to get food
+  * 6. Your household ran out of food because of a lack of money or other resources
+  * 7. You were hungry but did not eat because there was not enough money or other resources for food 
+  * 8. You went without eating for a whole day because of a lack of money or other resources
+
+### Load data and produce table
+
+```{r load food insecurity data, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Load Food Insecurity data
+food_ins_perc <- read.csv(
+  file = here("Data", "Food", "Health and Wellbeing Survey", "Food_Insecurity_2017_2023.csv"))
+
+# Produce table for "All Glasgow"
+food_ins_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  select(-Deprivation_Category) %>%
+  kable(
+    caption = "Percentage of people experiencing any food insecurity event in the last 12 months (All Glasgow)",
+    digits = 1,
+    col.names = c("Year", "People (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd FOOD1}
+
+# Set indicators metadata
+DMNCD <- "FOOD"
+UNIT <- "Percentage"
+INDCD <- "FOOD1"
+
+# Prepare data 
+food_ins_output <- food_ins_perc %>%
+  filter(Deprivation_Category == "All Glasgow") %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+      ),
+    VALUE = Food_Insecurity_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+food_ins_output <- food_ins_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0, 100
+food_ins_output <- food_ins_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed years
+real_years <- c("2018", "2023")
+
+# Add metadata
+food_ins_output <- food_ins_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "food_ins_output"
+  )
+
+# View final output
+print(food_ins_output)
+
+```
+
+### Plot food insecurity indicator (All Glasgow)
+Here we produce a plot of the percentage of people experiencing any event of food insecurity in Glasgow over the last 12 months (all areas). 
+
+```{r plot food insecurity all Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+bar_color <- "#009E73"
+
+# Prepare data
+plot_data <- food_ins_perc %>%
+  filter(Deprivation_Category == "All Glasgow")
+
+# Bar plot
+plot_gp_bar <- ggplot(plot_data, aes(x = Year, y = Food_Insecurity_Perc)) +
+  geom_col(fill = bar_color, width = 0.2) +
+  geom_text(aes(label = paste0(round(Food_Insecurity_Perc, 1), "%")),
+            vjust = -0.5, size = 8) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, max(plot_data$Food_Insecurity_Perc) * 1.2)
+  ) +
+  labs(
+    title = "Percentage of People Experiencing Any Event of Food Insecurity (All Glasgow)",
+    x = "\nYear",
+    y = "% of People\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_gp_bar)
+
+# Save plot
+ggsave(
+  "Outputs/food_insecurity_all_glasgow_bar.jpg",
+  plot_gp_bar,
+  width = 20, height = 12, units = "in", dpi = 300
+)
+
+```
+
+## b. Percentage of people who were unable to eat healthy and nutritious food because of a lack of money or other resources in the last 12 months
+
+HWBS figures for 2022/23 for this indicator can be found in the following 2022/23 report: https://www.stor.scot.nhs.uk/entities/publication/5fce493f-7f56-4071-91b6-32b645751c15. We extract data from "Table 6.3: Proportion who Experienced Each Event on the Food Insecurities Experience Scale in the Last 12 Months". This covers the 2022/23 year for all Glasgow City. 
+Similarly, for 2017/2018 HWBS figures for this indicator can be found in the following report: https://www.stor.scot.nhs.uk/entities/publication/4a7e5a05-3a30-4ce7-80d7-67082adf1b85. We extract numbers from the following table: "Table 6.4: Proportion who Experienced Each Event on the Food Insecurities Experience Scale in the Last 12 Months". 
+
+The relevant question asked in the survey was: You were unable to eat healthy and nutritious food because of a lack of money or other resources. (Yes/No)
+
+We manually create a .csv for both years which we then load here. 
+
+# Load data and produce table
+
+```{r load nutrition data all glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Load Nutrition data
+nutr_perc <- read.csv(
+  file = here("Data", "Food", "Health and Wellbeing Survey", "Nutrition_2017_2023.csv"))
+
+# Produce table
+nutr_perc %>%
+  kable(
+    caption = "Percentage of people unable to eat healthy and nutritious food due to lack of money/resources",
+    digits = 1,
+    col.names = c("Year", "People (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd FOOD3}
+
+# Set indicators metadata
+DMNCD <- "FOOD"
+UNIT <- "Percentage"
+INDCD <- "FOOD3"
+
+# Prepare data
+nutr_output <- nutr_perc %>%
+  mutate(
+    YEAR = case_when(
+      Year == "2017/18" ~ "2018",
+      Year == "2022/23" ~ "2023"
+      ),
+    VALUE = People_Nutr_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    )
+
+# Add missing years and interpolate/extrapolate
+nutr_output <- nutr_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+nutr_output <- nutr_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed years
+real_years <- c("2018", "2023")
+
+# Add metadata
+nutr_output <- nutr_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "nutr_output"
+  )
+
+# View final output
+print(nutr_output)
+
+```
+
+### Plot nutrition indicator 
+Here we produce a plot of the gap in the percentage of people unable to eat healthy and nutritious food due to lack of money/resources over the last 12 months in Glasgow.
+
+```{r plot nutrition glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Prepare data
+nutr_plot_df <- nutr_perc %>%
+  mutate(Year = as.factor(Year))
+
+# Set colour and font sizes
+bar_color <- "darkred"
+base_font_size <- 26
+
+# Plot
+plot_nutr <- ggplot(nutr_plot_df, aes(x = Year, y = People_Nutr_Perc, fill = Year)) +
+  geom_col(width = 0.3, fill = bar_color) +
+  geom_text(
+    aes(label = paste0(round(People_Nutr_Perc, 1), "%")),
+    vjust = -0.5,
+    size = 7
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, max(nutr_plot_df$People_Nutr_Perc) * 1.3)
+  ) +
+  labs(
+    title = "People Unable to Eat Healthy and Nutritious Food",
+    subtitle = "Due to Lack of Money/Resources",
+    x = "\nYear",
+    y = "% of People\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"  
+  )
+
+# Show plot
+print(plot_nutr)
+
+# Save plot
+ggsave(
+  "Outputs/nutrition_glasgow.jpg",
+  plot_nutr,
+  width = 20, height = 16, units = "in", dpi = 300
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all HWBS indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "HWBS_Indicators_Glasgow.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "HWBS_Indicators_Glasgow_Real_Only.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+
+
+
+
+
+
+
+
+

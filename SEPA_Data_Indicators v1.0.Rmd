@@ -1,0 +1,1995 @@
+---
+title: "SEPA_Data_Indicators"
+author: "Michail Georgiou"
+date: "2025-12-05"
+output:
+  html_document:
+    toc: true
+    toc_float: true
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from SEPA publicly available data.
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from SEPA data are:
+
+*  1. Cycle Water:
+  
+  *  a. Percentage of surface waters in Glasgow City that have at least good water quality.
+  *  b. Proportion of Glasgow's surface waters assessed as having at least ‘good’ overall status.
+  *  c. Proportion of Glasgow's groundwaters assessed as having at least ‘good’ status.
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork, GGally,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven, janitor, units,imputeTS, openxlsx)
+
+```
+
+# Cycle Water Indicators
+## a. Percentage of surface waters in Glasgow City that have at least good water quality.
+
+SEPA data for this indicator can be downloaded from the SEPA Water Classification Hub: https://informatics.sepa.org.uk/WaterClassificationHub/ .
+We set filters for surface waters, Glasgow City and water quality measurements. There are two different files; one with info for each water body and one with the water quality measurements. We download both datasets in .csv format. Files downloaded from SEPA are of "Unicode" type, so we manually re-save them as .xlsx. 
+
+The data coverage is from 2013 to 2024. 
+
+NB: Water body lengths in the information dataset reflect the length of each entire water body and not the length of each water body within the Glasgow local authority. We therefore calculate the indicator without taking length into account here. Future versions of the indicator can explore how to calculate water quality only for the parts of water bodies within the Glasgow local authority. We'd need an shp file for water bodies for this. 
+
+### Data Loading & Cleaning
+#### Load SEPA data
+Here we load the two .csv files downloaded from SEPA. We then clean the data to keep only columns of interest.
+The data also have columns for data confidence for each measurement. We use any data confidence for now because this is the best indication we can get. Wide majority are of high confidence anyway. 
+In some years, SEPA hasn't conducted actual assessments for some water bodies so there is a row of "previous results carried forward". When there's no assessment for a water body for a year, we use the carried forward results. 
+
+```{r load sepa surface data,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("SEPA_Data_Indicators v1.0.rmd")
+
+# Read in the surface waters info file
+sur_wat_info <- read_excel(here("Data","SEPA","Glasgow_surface_waters_info.xlsx"))
+
+## Keep columns of interest (ID, length for potential future use)
+sur_wat_info <- sur_wat_info %>%
+  select(ID, LENGTH_KM)
+
+# Read in the surface waters water quality file
+## Read the first two rows for headers
+headers <- read_excel(here("Data", "SEPA", "Glasgow_surface_water_quality.xlsx"), range = "A1:AB2", col_names = FALSE)
+
+## Read the data starting from the 3rd row
+sur_wat_quality <- read_excel(here("Data", "SEPA", "Glasgow_surface_water_quality.xlsx"), skip = 2, col_names = FALSE)
+
+## Combine first row (years) and second row (type) to create new column names
+colnames(sur_wat_quality) <- headers %>%
+  t() %>%                    
+  apply(1, function(x) paste(na.omit(x), collapse = "_")) %>% 
+  make_clean_names()
+
+# Merge with length data for future use
+sur_wat_quality <- sur_wat_quality %>%
+  left_join(sur_wat_info, by = c("id_id"="ID"))
+
+# Set empty to NA
+sur_wat_quality <- sur_wat_quality %>%
+  mutate(across(where(is.character), ~ na_if(., "(Empty)")))
+
+# Split datasets to calculated and carried forward readings
+calculated <- sur_wat_quality %>% filter(source_source == "Calculated")
+carried    <- sur_wat_quality %>% filter(source_source == "Previous results carried forward")
+
+# Find year columns
+year_cols <- grep("^x\\d{4}_", names(sur_wat_quality), value = TRUE)
+
+# Create function to pivot both datasets to long format
+pivot_long <- function(df) {
+  df %>%
+    pivot_longer(
+      cols = all_of(year_cols),
+      names_to = c("year", "type"),
+      names_pattern = "x(\\d{4})_(.*)",
+      values_to = "value"
+    ) %>%
+    pivot_wider(
+      names_from = type,
+      values_from = value
+    ) %>%
+    mutate(year = as.integer(year))
+}
+
+# Pivot both to long format
+calculated_long <- pivot_long(calculated)
+carried_long    <- pivot_long(carried)
+
+# Fill NA values from calculated with previous results carried forward
+final_sur_wat_quality_long <- calculated_long %>%
+  left_join(
+    carried_long %>% select(id_id, year, class, confidence_of_class),
+    by = c("id_id", "year"),
+    suffix = c("_calc", "_carry")
+  ) %>%
+  mutate(
+    class = if_else(is.na(class_calc), class_carry, class_calc),
+    confidence_of_class = if_else(is.na(confidence_of_class_calc), confidence_of_class_carry, confidence_of_class_calc)
+  ) %>%
+  select(id_id, name_name, year, class) %>%
+  rename(id = id_id,
+         name = name_name)
+
+# Show table
+datatable(
+  final_sur_wat_quality_long,
+  options = list(
+    scrollX = TRUE,   
+    scrollY = "500px", 
+    pageLength = 20,   
+    lengthChange = FALSE
+  )
+)
+
+```
+
+### Calculate percentages for each year and class
+Here we calculate the percentage for each year and water quality class for Glasgow surface waters.
+
+```{r calc perc all class glasgow,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set class order
+class_order <- c("High", "Good", "Moderate", "Poor", "Bad")
+
+# Calculate counts per class per year
+sur_class_percent <- final_sur_wat_quality_long %>%
+  filter(!is.na(class)) %>%
+  group_by(year, class) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(year) %>%
+  mutate(
+    percent = n / sum(n)
+  ) %>%
+  select(year, class, percent) %>%
+  ungroup() %>%
+  mutate(class = factor(class, levels = class_order))
+
+# Pivot to wide format
+sur_class_percent_wide <- sur_class_percent %>%
+  pivot_wider(
+    names_from = year,
+    values_from = percent,
+    values_fill = 0   
+  ) %>%
+  rename("Water Quality Class" = class)
+
+# Format percentages 
+sur_class_percent_wide_formatted <- sur_class_percent_wide %>%
+  mutate(`Water Quality Class` = factor(`Water Quality Class`, levels = class_order)) %>%
+  arrange(`Water Quality Class`) %>%
+  mutate(across(-`Water Quality Class`, ~ scales::percent(., accuracy = 1)))
+
+# Create table
+sur_class_percent_wide_formatted %>%
+  kable(
+    caption = "Percentage of Surface Waters by Water Quality Class (Glasgow)",
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Plot percentage of at least good water quality surface waters in Glasgow
+Here we plot the percentage of at least good water quality class for surface water in Glasgow. This includes good & high water quality classes. 
+
+```{r plot good wq perc glasgow surf, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Calculate % of water bodies that are Good or High per year
+plot_data <- final_sur_wat_quality_long %>%
+  filter(!is.na(class)) %>%
+  mutate(high_good = class %in% c("High", "Good")) %>%
+  group_by(year) %>%
+  summarise(
+    Percentage = mean(high_good) * 100
+  ) %>%
+  ungroup() %>%
+  mutate(year = factor(year))
+
+# Plot
+plot_good_quality <- ggplot(plot_data, aes(x = year, y = Percentage, group = 1)) +
+  geom_line(size = 1.5, color = cbPalette[1]) +
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(Percentage, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Percentage of Surface Waters with at least Good Water Quality (Glasgow)",
+    x = "\nYear",
+    y = "% of Water Bodies\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_good_quality)
+
+# Save plot
+ggsave(here("Outputs", "surface_water_good_quality_glasgow.jpg"),
+       plot_good_quality, width = 20, height = 16, units = "in", dpi = 300)
+
+```
+
+## a (v2.0). Percentage of surface waters in Glasgow City that have at least good water quality (LENGTH-WEIGHTED).
+
+SEPA data for this indicator can be downloaded from the SEPA Water Classification Hub: https://informatics.sepa.org.uk/WaterClassificationHub/ .
+We set filters for surface waters, Glasgow City and water quality measurements. There are two different files; one with info for each water body and one with the water quality measurements. We download both datasets in .csv format. Files downloaded from SEPA are of "Unicode" type, so we manually re-save them as .xlsx. 
+
+The data coverage is from 2013 to 2024. 
+
+NB: Water body lengths in the information dataset reflect the length of each entire water body and not the length of each water body within the Glasgow local authority. 
+
+In this version of the indicator we use a shapefile for Glasgow Local Authority which can be downloaded here: https://www.data.gov.uk/dataset/8e3a4564-8081-42ec-8772-03ade11d4acf/local-authority-boundaries-scotland1 and the OS Open Rivers shapefile which can be downloaded here: https://www.data.gov.uk/dataset/dc29160b-b163-4c6e-8817-f313229bcc23/os-open-rivers1. 
+
+With these, we do the following: 
+  Clip OS River data to the Glasgow City local authority boundary and calculate length within Glasgow. 
+  Dissolve river segments and calculate their lengths within Glasgow.
+  Assign rivers from OS to the closest SEPA water body centroid. 
+  Assume water quality class is uniform along each water body.
+
+The final indicator reports the proportion of total river length within Glasgow that is classified as at least Good water quality.
+
+### Data Loading & Cleaning
+#### Load SEPA data
+Here we load the two .csv files downloaded from SEPA. We then clean the data to keep only columns of interest.
+The data also have columns for data confidence for each measurement. We use any data confidence for now because this is the best indication we can get. Wide majority are of high confidence anyway. 
+In some years, SEPA hasn't conducted actual assessments for some water bodies so there is a row of "previous results carried forward". When there's no assessment for a water body for a year, we use the carried forward results. 
+
+```{r sepa wq data v2}
+
+# Read in the surface waters info file
+sur_wat_info <- read_excel(
+  here("Data","SEPA","Glasgow_surface_waters_info.xlsx")
+)
+
+# Read in the surface waters water quality file
+## Read the first two rows for headers
+headers <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_water_quality.xlsx"),
+  range = "A1:AB2",
+  col_names = FALSE
+)
+
+## Read the data starting from the 3rd row
+sur_wat_quality <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_water_quality.xlsx"),
+  skip = 2,
+  col_names = FALSE
+)
+
+## Combine first row (years) and second row (type) to create new column names
+colnames(sur_wat_quality) <- headers %>%
+  t() %>%
+  apply(1, function(x) paste(na.omit(x), collapse = "_")) %>%
+  make_clean_names()
+
+# Merge with length data for future use
+sur_wat_quality <- sur_wat_quality %>%
+  left_join(sur_wat_info, by = c("id_id" = "ID")) %>%
+  mutate(across(where(is.character), ~ na_if(., "(Empty)")))
+
+# Split datasets to calculated and carried forward readings
+calculated <- sur_wat_quality %>% filter(source_source == "Calculated")
+carried    <- sur_wat_quality %>% filter(source_source == "Previous results carried forward")
+
+# Find year columns
+year_cols <- grep("^x\\d{4}_", names(sur_wat_quality), value = TRUE)
+
+# Create function to pivot both datasets to long format
+pivot_long <- function(df) {
+  df %>%
+    pivot_longer(
+      cols = all_of(year_cols),
+      names_to = c("year", "type"),
+      names_pattern = "x(\\d{4})_(.*)",
+      values_to = "value"
+    ) %>%
+    pivot_wider(
+      names_from = type,
+      values_from = value
+    ) %>%
+    mutate(year = as.integer(year))
+}
+
+# Pivot both to long format
+calculated_long <- pivot_long(calculated)
+carried_long    <- pivot_long(carried)
+
+# Fill NA values from calculated with previous results carried forward
+final_sur_wat_quality_long <- calculated_long %>%
+  left_join(
+    carried_long %>% select(id_id, year, class),
+    by = c("id_id", "year"),
+    suffix = c("_calc", "_carry")
+  ) %>%
+  mutate(
+    class = if_else(is.na(class_calc), class_carry, class_calc)
+  ) %>%
+  select(id_id, name_name, year, class) %>%
+  rename(
+    id   = id_id,
+    name = name_name
+  )
+
+```
+
+#### Load LA Boundaries and OS River data
+Here we load the LA Boundaries and the OS River data shapefiles. 
+We keep only data within the Glasgow LA
+
+```{r load la river shp}
+
+# Glasgow local authority boundary
+glasgow_la <- st_read(
+  here("Data", "Geography", "LA Boundaries Scotland", "pub_las.shp"),
+  quiet = TRUE
+) %>%
+  filter(local_auth == "Glasgow City")
+
+# OS River data
+rivers <- st_read(
+  here("Data", "OS", "OS Open Rivers", "WatercourseLink.shp"),
+  quiet = TRUE
+)
+
+# Make CRS match
+glasgow_la <- st_transform(glasgow_la, st_crs(rivers))
+
+```
+
+#### Clip rivers to Glasgow and join to water quality data
+Here we clip rivers within the Glasgow LA only and calculate their length. We then dissolve rivers, because the current dataset is very segmented.
+
+```{r clip rivers Glasgow LA}
+
+# Find the rivers within the Glasgow LA and calculate length
+rivers_glasgow <- st_intersection(rivers, glasgow_la) %>%
+  mutate(
+    length_km_glasgow = as.numeric(
+      set_units(st_length(.), "km")
+    )
+  )
+
+# Dissolve rivers in Glasgow because there are multiple entries and the dataset is very segmented
+rivers_glasgow_dissolved <- rivers_glasgow %>%
+  group_by(identifier) %>%
+  summarise(
+    length_km_glasgow = sum(length_km_glasgow),
+    geometry = st_union(geometry),
+    .groups = "drop"
+  )
+
+```
+
+####Create SEPA water body centroids and assign to closest river from OS data
+Here we create centroids for each water body in the SEPA data. We then assign rivers from the OS data to the nearest SEPA centroid.
+
+```{r create centroids SEPA, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Create centroids
+sepa_centroids <- sur_wat_info %>%
+  select(
+    id = ID,
+    EASTING,
+    NORTHING
+  ) %>%
+  filter(!is.na(EASTING), !is.na(NORTHING)) %>%
+  st_as_sf(
+    coords = c("EASTING", "NORTHING"),
+    crs = st_crs(rivers)
+  )
+
+# Set OS river centroids
+river_centroids <- st_centroid(rivers_glasgow_dissolved)
+
+# Identify the closest SEPA centroid
+nearest_idx <- st_nearest_feature(
+  river_centroids,
+  sepa_centroids
+)
+
+# Assign rivers
+rivers_assigned <- rivers_glasgow_dissolved %>%
+  mutate(
+    sepa_id = sepa_centroids$id[nearest_idx]
+  )
+
+# Expand rivers to all years
+## Find all rivers across all years
+all_years <- unique(final_sur_wat_quality_long$year)
+
+# Expand river lines to all years
+rivers_yearly <- rivers_assigned %>%
+  tidyr::crossing(year = all_years) %>%
+  left_join(
+    final_sur_wat_quality_long,
+    by = c("sepa_id" = "id", "year" = "year")
+  )
+
+# Show table
+rivers_yearly %>%
+  st_drop_geometry() %>%  
+  datatable(
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE,
+      autoWidth = TRUE,
+      columnDefs = list(
+        list(width = '180px', targets = 0),  
+        list(width = '80px', targets = c(1, 3, 4)), 
+        list(width = '120px', targets = c(5, 6)) 
+      )
+    ),
+    rownames = FALSE,
+    filter = "top",
+    caption = htmltools::tags$caption(
+      style = 'caption-side: top; text-align: left;',
+      'Yearly Surface Waters Quality Records'
+    )
+  ) %>%
+  formatRound(
+    columns = "length_km_glasgow",
+    digits = 2
+  ) %>%
+  formatStyle(
+    "class",
+    backgroundColor = styleEqual(
+      c("Good", "Moderate", "Poor", "Bad"),
+      c("#d9f2d9", "#fff2cc", "#f4cccc", "#ea9999")
+    ),
+    fontWeight = "bold"
+  )
+
+```
+
+#### Calculate water quality indicator and plot data
+Here we calculate a length-weighted water quality indicator for Glasgow and plot the data
+
+```{r calc wq and plot, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Calculate wq indicator
+indicator_length_weighted <- rivers_yearly %>%
+  mutate(good_or_better = class %in% c("High", "Good")) %>%
+  group_by(year) %>%
+  summarise(
+    total_length_km = sum(length_km_glasgow),
+    good_length_km  = sum(length_km_glasgow[good_or_better], na.rm = TRUE),
+    percent_good    = 100 * good_length_km / total_length_km,
+    .groups = "drop"
+  )
+
+# Prepare data to plot
+plot_data <- indicator_length_weighted %>%
+  mutate(year = factor(year))
+
+# Set base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Plot
+plot_good_quality <- ggplot(plot_data, aes(x = year, y = percent_good, group = 1)) +
+  geom_line(linewidth = 1.5, color = cbPalette[1]) +
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(percent_good, 1), "%")),
+    size = 8,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    labels = function(x) paste0(round(x, 1), "%")
+  ) +
+  labs(
+    title = "Length-weighted % of River Network with at least Good Water Quality (Glasgow)",
+    x = "\nYear",
+    y = "% of River Length\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_good_quality)
+
+# Save plot
+ggsave(
+  here("Outputs", "surface_water_good_quality_glasgow_length_weighted.jpg"),
+  plot_good_quality,
+  width = 20,
+  height = 16,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd CYWAT1}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "CYWAT"
+UNIT <- "Percentage"
+INDCD <- "CYWAT1"
+
+# Create indicator output
+river_quality_length_output <- indicator_length_weighted %>%
+  select(
+    year,
+    percent_good
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = percent_good
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    LA = "Glasgow City",
+    VALUE = round(VALUE, 2)
+    )
+
+# Add missing years and interpolate/extrapolate
+river_quality_length_output <- river_quality_length_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+river_quality_length_output <- river_quality_length_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- indicator_length_weighted %>%
+  pull(year) %>%
+  unique() %>%
+  as.character()
+
+# Add metadata
+river_quality_length_output <- river_quality_length_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "river_quality_length_output"
+  )
+
+# View final output
+print(river_quality_length_output)
+
+```
+
+### Calculate the long-term target for surface waters water quality
+Here we join the SEPA long-term water quality targets for each water body to the assigned river network and calculate the length-weighted percentage of the Glasgow river network that is expected to achieve at least Good water quality once all long-term targets are met. The targets data derive from: https://informatics.sepa.org.uk/RBMP3/. This is based on the "River basin management plan for Scotland 2021-2027". 
+
+```{r calc longterm targets wq}
+
+# Read SEPA long-term water quality targets
+surface_water_targets <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_waters_longterm_targets.xlsx")
+)
+
+# Join water quality targets to assigned rivers
+rivers_targets <- rivers_assigned %>%
+  left_join(
+    surface_water_targets,
+    by = "sepa_id"
+  )
+
+# Display water body water quality targets
+## Fix table
+water_body_targets_table <- rivers_targets %>%
+  st_drop_geometry() %>%
+  select(
+    sepa_id,
+    target_class_wq
+  ) %>%
+  distinct() %>%
+  left_join(
+    rivers_yearly %>%
+      st_drop_geometry() %>%
+      select(sepa_id, name) %>%
+      distinct(),
+    by = "sepa_id"
+  ) %>%
+  select(
+    sepa_id,
+    name,
+    target_class_wq
+  ) %>%
+  arrange(sepa_id)
+
+## Produce table
+water_body_targets_table %>%
+  datatable(
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE,
+      autoWidth = TRUE
+    ),
+    rownames = FALSE,
+    filter = "top",
+    caption = htmltools::tags$caption(
+      style = "caption-side: top; text-align: left;",
+      "Long-term Surface Water Quality Targets by Water Body"
+    )
+  ) %>%
+  formatStyle(
+    "target_class_wq",
+    backgroundColor = styleEqual(
+      c("High", "Good", "Moderate", "Poor", "Bad"),
+      c("#b6d7a8", "#d9f2d9", "#fff2cc", "#f4cccc", "#ea9999")
+    ),
+    fontWeight = "bold"
+  )
+
+# Calculate the length-weighted target indicator
+indicator_length_weighted_target <- rivers_targets %>%
+  mutate(
+    good_or_better = target_class_wq %in% c("High", "Good")
+  ) %>%
+  summarise(
+    total_length_km = sum(length_km_glasgow),
+    good_length_km = sum(length_km_glasgow[good_or_better], na.rm = TRUE),
+    percent_good_target = 100 * good_length_km / total_length_km
+  )
+
+# Display result
+indicator_length_weighted_target
+
+# Print target message
+cat(
+  paste0(
+    "SEPA long-term target is: ",
+    round(indicator_length_weighted_target$percent_good_target, 1),
+    "% of surface waters in Glasgow City with at least Good water quality."
+  )
+)
+
+```
+
+## b. Percentage of surface waters in Glasgow City assessed as having at least ‘good’ overall status
+
+### Data Loading & Cleaning
+#### Load SEPA data
+Here we load the two .csv files downloaded from SEPA. Info dataset is the same as in the above indicator. We then clean the data to keep only columns of interest.
+The data also have columns for data confidence for each measurement. We use any data confidence for now because this is the best indication we can get. Wide majority are of high confidence anyway. 
+
+In some years, SEPA hasn't conducted actual assessments for some water bodies so there is a row of "previous results carried forward". When there's no assessment for a water body for a year, we use the carried forward results. 
+
+```{r load sepa surface overall status data,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Read in the surface waters info file
+sur_wat_info <- read_excel(here("Data","SEPA","Glasgow_surface_waters_info.xlsx"))
+
+## Keep columns of interest (ID, length for potential future use)
+sur_wat_info <- sur_wat_info %>%
+  select(ID, LENGTH_KM)
+
+# Read in the surface waters overall status file
+## Read the first two rows for headers
+headers <- read_excel(here("Data", "SEPA", "Glasgow_surface_overall_status.xlsx"), range = "A1:AB2", col_names = FALSE)
+
+## Read the data starting from the 3rd row
+sur_overl_st <- read_excel(here("Data", "SEPA", "Glasgow_surface_overall_status.xlsx"), skip = 2, range = "A3:AB33", col_names = FALSE)
+
+## Combine first row (years) and second row (type) to create new column names
+colnames(sur_overl_st) <- headers %>%
+  t() %>%                    
+  apply(1, function(x) paste(na.omit(x), collapse = "_")) %>% 
+  make_clean_names()
+
+# Merge with length data for future use
+sur_overl_st <- sur_overl_st %>%
+  left_join(sur_wat_info, by = c("id_id"="ID"))
+
+# Remove "Overide" or "Override" source (all empty)
+sur_overl_st <- sur_overl_st %>%
+  filter(!source_source %in% c("Overide", "Override"))
+
+# Set empty to NA
+sur_overl_st <- sur_overl_st %>%
+  mutate(across(where(is.character), ~ na_if(., "(Empty)")))
+
+# Split datasets to calculated and carrier forward readings
+calculated <- sur_overl_st %>% filter(source_source == "Calculated")
+carried    <- sur_overl_st %>% filter(source_source == "Previous results carried forward")
+
+# Find year columns
+year_cols <- grep("^x\\d{4}_", names(sur_overl_st), value = TRUE)
+
+# Create function to pivot both datasets to long format
+pivot_long <- function(df) {
+  df %>%
+    pivot_longer(
+      cols = all_of(year_cols),
+      names_to = c("year", "type"),
+      names_pattern = "x(\\d{4})_(.*)",
+      values_to = "value"
+    ) %>%
+    pivot_wider(
+      names_from = type,
+      values_from = value
+    ) %>%
+    mutate(year = as.integer(year))
+}
+
+# Pivot both to long format
+calculated_long <- pivot_long(calculated)
+carried_long    <- pivot_long(carried)
+
+# Fill NA values from calculated with previous results carried forward
+final_sur_overl_st_long <- calculated_long %>%
+  left_join(
+    carried_long %>% select(id_id, year, class, confidence_of_class),
+    by = c("id_id", "year"),
+    suffix = c("_calc", "_carry")
+  ) %>%
+  mutate(
+    class = if_else(is.na(class_calc), class_carry, class_calc),
+    confidence_of_class = if_else(is.na(confidence_of_class_calc), confidence_of_class_carry, confidence_of_class_calc)
+  ) %>%
+  select(id_id, name_name, year, class) %>%
+  rename(id = id_id,
+         name = name_name)
+
+# Fix status levels
+final_sur_overl_st_long <- final_sur_overl_st_long %>%
+  mutate(
+    class = recode(
+      class,
+      "Poor ecological potential" = "Poor",
+      "Moderate ecological potential" = "Moderate",
+      "Good ecological potential" = "Good",
+      "Bad ecological potential" = "Bad"
+    )
+  )
+
+# Show table
+datatable(
+  final_sur_overl_st_long,
+  options = list(
+    scrollX = TRUE,   
+    scrollY = "500px", 
+    pageLength = 20,   
+    lengthChange = FALSE
+  )
+)
+
+```
+
+### Calculate percentages for each year and overall status
+Here we calculate the percentage for each year and overall status for Glasgow surface waters.
+
+```{r calc perc all overall status glasgow,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set class order
+class_order <- c("High","Good", "Moderate", "Poor", "Bad")
+
+# Calculate counts per class per year
+sur_class_percent <- final_sur_overl_st_long %>%
+  filter(!is.na(class)) %>%
+  group_by(year, class) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(year) %>%
+  complete(class = class_order, fill = list(n = 0)) %>%
+  mutate(
+    percent = n / sum(n)
+  ) %>%
+  select(year, class, percent) %>%
+  ungroup() %>%
+  mutate(class = factor(class, levels = class_order))
+
+# Pivot to wide format
+sur_class_percent_wide <- sur_class_percent %>%
+  pivot_wider(
+    names_from = year,
+    values_from = percent,
+    values_fill = 0   
+  ) %>%
+  rename("Overall Status" = class)
+
+# Format percentages 
+sur_class_percent_wide_formatted <- sur_class_percent_wide %>%
+  mutate(`Overall Status` = factor(`Overall Status`, levels = class_order)) %>%
+  arrange(`Overall Status`) %>%
+  mutate(across(-`Overall Status`, ~ scales::percent(., accuracy = 1)))
+
+# Create table
+sur_class_percent_wide_formatted %>%
+  kable(
+    caption = "Percentage of Surface Waters by Overall Status (Glasgow)",
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Plot percentage of at least good overall status surface waters in Glasgow
+Here we plot the percentage of at least good overall status for surface water in Glasgow. This includes good & high overall status (none in high category in Glasgow) 
+
+```{r plot good overall status perc glasgow surf, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Calculate % of water bodies that are Good or High per year
+plot_data <- final_sur_overl_st_long %>%
+  filter(!is.na(class)) %>%
+  mutate(high_good = class %in% c("High", "Good")) %>%
+  group_by(year) %>%
+  summarise(
+    Percentage = mean(high_good) * 100
+  ) %>%
+  ungroup() %>%
+  mutate(year = factor(year))
+
+# Plot
+plot_overall_status <- ggplot(plot_data, aes(x = year, y = Percentage, group = 1)) +
+  geom_line(size = 1.5, color = cbPalette[1]) +
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(Percentage, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Percentage of Surface Waters with at least Good Overall Status (Glasgow)",
+    x = "\nYear",
+    y = "% of Water Bodies\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_overall_status)
+
+# Save plot
+ggsave(here("Outputs", "surface_water_good_overall_status_glasgow.jpg"),
+       plot_overall_status, width = 20, height = 16, units = "in", dpi = 300)
+
+```
+
+## b (v2.0). Percentage of surface waters in Glasgow City assessed as having at least ‘good’ overall status (LENGTH-WEIGHTED)
+
+### Data Loading & Cleaning
+#### Load SEPA data
+Here we load the two .csv files downloaded from SEPA. Info dataset is the same as in the above indicator. We then clean the data to keep only columns of interest.
+The data also have columns for data confidence for each measurement. We use any data confidence for now because this is the best indication we can get. Wide majority are of high confidence anyway. 
+
+In some years, SEPA hasn't conducted actual assessments for some water bodies so there is a row of "previous results carried forward". When there's no assessment for a water body for a year, we use the carried forward results. 
+
+NB: Water body lengths in the information dataset reflect the length of each entire water body and not the length of each water body within the Glasgow local authority. 
+
+In this version of the indicator we use a shapefile for Glasgow Local Authority which can be downloaded here: https://www.data.gov.uk/dataset/8e3a4564-8081-42ec-8772-03ade11d4acf/local-authority-boundaries-scotland1 and the OS Open Rivers shapefile which can be downloaded here: https://www.data.gov.uk/dataset/dc29160b-b163-4c6e-8817-f313229bcc23/os-open-rivers1. 
+
+With these, we do the following: 
+  Clip OS River data to the Glasgow City local authority boundary and calculate length within Glasgow. 
+  Dissolve river segments and calculate their lengths within Glasgow.
+  Assign rivers from OS to the closest SEPA water body centroid. 
+  Assume overall status class is uniform along each water body.
+
+The final indicator reports the proportion of total river length within Glasgow that is classified as at least Good overall status.
+
+```{r sepa ovrl sts data v2}
+
+# Read in the surface waters info 
+sur_wat_info <- read_excel(here("Data","SEPA","Glasgow_surface_waters_info.xlsx"))
+
+## Keep columns of interest (ID, length for potential future use)
+sur_wat_info <- sur_wat_info %>%
+  select(ID, LENGTH_KM, EASTING, NORTHING)
+
+# Read in the surface waters overall status file
+## Read the first two rows for headers
+headers <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_overall_status.xlsx"),
+  range = "A1:AB2",
+  col_names = FALSE
+)
+
+## Read the data starting from the 3rd row
+sur_overl_st <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_overall_status.xlsx"),
+  skip = 2,
+  range = "A3:AB33",
+  col_names = FALSE
+)
+
+## Combine first row (years) and second row (type) to create new column names
+colnames(sur_overl_st) <- headers %>%
+  t() %>%                    
+  apply(1, function(x) paste(na.omit(x), collapse = "_")) %>% 
+  make_clean_names()
+
+# Merge with length data for future use
+sur_overl_st <- sur_overl_st %>%
+  left_join(sur_wat_info, by = c("id_id" = "ID"))
+
+# Remove "Overide" or "Override" source (all empty)
+sur_overl_st <- sur_overl_st %>%
+  filter(!source_source %in% c("Overide", "Override"))
+
+# Set empty to NA
+sur_overl_st <- sur_overl_st %>%
+  mutate(across(where(is.character), ~ na_if(., "(Empty)")))
+
+# Split datasets to calculated and carried forward readings
+calculated <- sur_overl_st %>% filter(source_source == "Calculated")
+carried    <- sur_overl_st %>% filter(source_source == "Previous results carried forward")
+
+# Find year columns
+year_cols <- grep("^x\\d{4}_", names(sur_overl_st), value = TRUE)
+
+# Create function to transform to long format
+pivot_long <- function(df) {
+  df %>%
+    pivot_longer(
+      cols = all_of(year_cols),
+      names_to = c("year", "type"),
+      names_pattern = "x(\\d{4})_(.*)",
+      values_to = "value"
+    ) %>%
+    pivot_wider(
+      names_from = type,
+      values_from = value
+    ) %>%
+    mutate(year = as.integer(year))
+}
+
+# Pivot both to long format
+calculated_long <- pivot_long(calculated)
+carried_long    <- pivot_long(carried)
+
+# Combine calculated + carried forward
+final_sur_overl_st_long <- calculated_long %>%
+  left_join(
+    carried_long %>% select(id_id, year, class),
+    by = c("id_id", "year"),
+    suffix = c("_calc", "_carry")
+  ) %>%
+  mutate(
+    class = if_else(is.na(class_calc), class_carry, class_calc)
+  ) %>%
+  select(id_id, name_name, year, class) %>%
+  rename(
+    id   = id_id,
+    name = name_name
+  )
+
+# Fix status levels
+final_sur_overl_st_long <- final_sur_overl_st_long %>%
+  mutate(
+    class = recode(
+      class,
+      "Poor ecological potential" = "Poor",
+      "Moderate ecological potential" = "Moderate",
+      "Good ecological potential" = "Good",
+      "Bad ecological potential" = "Bad"
+    )
+  )
+
+```
+
+#### Load LA Boundaries and OS River data
+Here we load the LA Boundaries and the OS River data shapefiles. 
+We keep only data within the Glasgow LA
+
+```{r load la river ovrl sts shp}
+
+# Glasgow local authority boundary
+glasgow_la <- st_read(
+  here("Data", "Geography", "LA Boundaries Scotland", "pub_las.shp"),
+  quiet = TRUE
+) %>%
+  filter(local_auth == "Glasgow City")
+
+# OS Open Rivers
+rivers <- st_read(
+  here("Data", "OS", "OS Open Rivers", "WatercourseLink.shp"),
+  quiet = TRUE
+)
+
+# CRS match
+glasgow_la <- st_transform(glasgow_la, st_crs(rivers))
+
+```
+
+#### Clip rivers to Glasgow and join to overall status data
+Here we clip rivers within the Glasgow LA only and calculate their length. We then dissolve rivers, because the current dataset is very segmented.
+
+```{r clip rivers ovrl sts Glasgow LA}
+
+# Find the rivers within the Glasgow LA and calculate length
+rivers_glasgow <- st_intersection(rivers, glasgow_la) %>%
+  mutate(
+    length_km_glasgow = as.numeric(
+      units::set_units(st_length(.), "km")
+    )
+  )
+
+# Dissolve rivers in Glasgow because there are multiple entries and the dataset is very segmented
+rivers_glasgow_dissolved <- rivers_glasgow %>%
+  group_by(identifier) %>%
+  summarise(
+    length_km_glasgow = sum(length_km_glasgow),
+    geometry = st_union(geometry),
+    .groups = "drop"
+  )
+
+```
+
+####Create SEPA water body centroids and assign to closest river from OS data
+Here we create centroids for each water body in the SEPA data. We then assign rivers from the OS data to the nearest SEPA centroid.
+
+```{r create centroids SEPA ovrl sts}
+
+# Create centroids
+sepa_centroids <- sur_wat_info %>%
+  select(
+    id = ID,
+    EASTING,
+    NORTHING
+  ) %>%
+  filter(!is.na(EASTING), !is.na(NORTHING)) %>%
+  st_as_sf(
+    coords = c("EASTING", "NORTHING"),
+    crs = st_crs(rivers)
+  )
+
+# Set OS river centroids
+river_centroids <- st_centroid(rivers_glasgow_dissolved)
+
+# Identify the closest SEPA centroid
+nearest_idx <- st_nearest_feature(
+  river_centroids,
+  sepa_centroids
+)
+
+# Assign rivers
+rivers_assigned <- rivers_glasgow_dissolved %>%
+  mutate(
+    sepa_id = sepa_centroids$id[nearest_idx]
+  )
+
+# Expand rivers to all years
+## Find all rivers across all years
+all_years <- sort(unique(final_sur_overl_st_long$year))
+
+# Expand river lines to all years
+rivers_yearly <- rivers_assigned %>%
+  tidyr::crossing(year = all_years) %>%
+  left_join(
+    final_sur_overl_st_long,
+    by = c("sepa_id" = "id", "year" = "year")
+  )
+
+# Show table
+rivers_yearly %>%
+  st_drop_geometry() %>%  
+  datatable(
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE,
+      autoWidth = TRUE,
+      columnDefs = list(
+        list(width = '180px', targets = 0),  
+        list(width = '80px', targets = c(1, 3, 4)), 
+        list(width = '120px', targets = c(5, 6)) 
+      )
+    ),
+    rownames = FALSE,
+    filter = "top",
+    caption = htmltools::tags$caption(
+      style = 'caption-side: top; text-align: left;',
+      'Yearly Surface Waters Quality Records'
+    )
+  ) %>%
+  formatRound(
+    columns = "length_km_glasgow",
+    digits = 2
+  ) %>%
+  formatStyle(
+    "class",
+    backgroundColor = styleEqual(
+      c("Good", "Moderate", "Poor", "Bad"),
+      c("#d9f2d9", "#fff2cc", "#f4cccc", "#ea9999")
+    ),
+    fontWeight = "bold"
+  )
+
+```
+
+#### Calculate overall status indicator and plot data
+Here we calculate a length-weighted overall status indicator for Glasgow and plot the data
+
+```{r calc ovrl sts and plot, fig.width = 21, fig.height = 16, out.width = "100%"}
+
+# Calculate overall status indicator
+indicator_length_weighted <- rivers_yearly %>%
+  mutate(good_or_better = class %in% c("High", "Good")) %>%
+  group_by(year) %>%
+  summarise(
+    total_length_km = sum(length_km_glasgow),
+    good_length_km  = sum(length_km_glasgow[good_or_better], na.rm = TRUE),
+    percent_good    = 100 * good_length_km / total_length_km,
+    .groups = "drop"
+  )
+
+# Prepare data to plot
+plot_data <- indicator_length_weighted %>%
+  mutate(year = factor(year))
+
+# Set base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Plot
+plot_overall_status_v2 <- ggplot(plot_data, aes(x = year, y = percent_good, group = 1)) +
+  geom_line(linewidth = 1.5, color = cbPalette[1]) +
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(percent_good, 1), "%")),
+    size = 8,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    labels = function(x) paste0(round(x, 1), "%")
+  ) +
+  labs(
+    title = "Percentage of Surface Waters with at least Good Overall Status (Glasgow)(Length-weighted)",
+    x = "\nYear",
+    y = "% of Surface Waters\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text  = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_overall_status_v2)
+
+# Save plot
+ggsave(
+  here("Outputs", "surface_water_overall_status_glasgow_length_weighted.jpg"),
+  plot_overall_status_v2,
+  width = 21,
+  height = 16,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Calculate the long-term target for surface waters overall status
+Here we join the SEPA long-term overall status targets for each water body to the assigned river network and calculate the length-weighted percentage of the Glasgow river network that is expected to achieve at least Good overall status once all long-term targets are met. The targets data derive from: https://informatics.sepa.org.uk/RBMP3/. This is based on the "River basin management plan for Scotland 2021-2027". 
+
+```{r calc longterm targets oes}
+
+# Read SEPA long-term overall status targets
+surface_overall_status_targets <- read_excel(
+  here("Data", "SEPA", "Glasgow_surface_waters_longterm_targets.xlsx")
+)
+
+# Join overall status targets to assigned rivers
+rivers_overall_status_targets <- rivers_assigned %>%
+  left_join(
+    surface_overall_status_targets,
+    by = "sepa_id"
+  )
+
+# Display water body overall status targets
+## Fix table
+water_body_overall_status_targets_table <- rivers_overall_status_targets %>%
+  st_drop_geometry() %>%
+  select(
+    sepa_id,
+    target_class_oes
+  ) %>%
+  distinct() %>%
+  left_join(
+    rivers_yearly %>%
+      st_drop_geometry() %>%
+      select(sepa_id, name) %>%
+      distinct(),
+    by = "sepa_id"
+  ) %>%
+  select(
+    sepa_id,
+    name,
+    target_class_oes
+  ) %>%
+  arrange(sepa_id)
+
+## Produce table
+water_body_overall_status_targets_table %>%
+  datatable(
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE,
+      autoWidth = TRUE
+    ),
+    rownames = FALSE,
+    filter = "top",
+    caption = htmltools::tags$caption(
+      style = "caption-side: top; text-align: left;",
+      "Long-term Overall Status Targets by Water Body"
+    )
+  ) %>%
+  formatStyle(
+    "target_class_oes",
+    backgroundColor = styleEqual(
+      c("High", "Good", "Moderate", "Poor", "Bad"),
+      c("#b6d7a8", "#d9f2d9", "#fff2cc", "#f4cccc", "#ea9999")
+    ),
+    fontWeight = "bold"
+  )
+
+# Calculate the length-weighted target indicator
+indicator_length_weighted_overall_status_target <- rivers_overall_status_targets %>%
+  mutate(
+    good_or_better = target_class_oes %in% c("High", "Good")
+  ) %>%
+  summarise(
+    total_length_km = sum(length_km_glasgow),
+    good_length_km = sum(length_km_glasgow[good_or_better], na.rm = TRUE),
+    percent_good_target = 100 * good_length_km / total_length_km
+  )
+
+# Round percentage to no decimals
+indicator_length_weighted_overall_status_target <- indicator_length_weighted_overall_status_target %>%
+  mutate(
+    percent_good_target = round(percent_good_target, 0)
+  )
+
+# Display result
+indicator_length_weighted_overall_status_target
+
+# Print target message
+cat(
+  paste0(
+    "SEPA long-term target is: ",
+    round(indicator_length_weighted_overall_status_target$percent_good_target, 0),
+    "% of surface waters in Glasgow City with at least Good overall status."
+  )
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd CYWAT2}
+
+# Set indicators metadata
+DMNCD <- "CYWAT"
+UNIT <- "Percentage"
+INDCD <- "CYWAT2"
+
+# Create indicator output
+surface_water_length_status_output <- indicator_length_weighted %>%
+  select(
+    year,
+    percent_good
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = percent_good
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    LA = "Glasgow City",
+    VALUE = round(VALUE, 2)
+    )
+
+# Add missing years and interpolate/extrapolate
+surface_water_length_status_output <- surface_water_length_status_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+surface_water_length_status_output <- surface_water_length_status_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag real years
+real_years <- indicator_length_weighted %>%
+  pull(year) %>%
+  unique() %>%
+  as.character()
+
+# Add metadata
+surface_water_length_status_output <- surface_water_length_status_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "surface_water_length_status_output"
+  )
+
+# View final output
+print(surface_water_length_status_output)
+
+```
+
+#### Sanity Check
+Here we run a number of tests for some sanity check on the assignment method of rivers
+
+```{r sense check ovrl sts, , fig.width = 21, fig.height = 16, out.width = "100%"}
+
+# Check if there are any rivers without a SEPA assignment
+sum(is.na(rivers_assigned$sepa_id))
+
+# Count how many rivers are assigned to each SEPA water body
+rivers_assigned %>%
+  st_set_geometry(NULL) %>%
+  count(sepa_id, sort = TRUE)
+
+# Compare total lengths (SEPA bodies vs total river length in Glasgow LA)
+sum(rivers_glasgow_dissolved$length_km_glasgow)
+sum(rivers_assigned$length_km_glasgow)
+
+# Check that each SEPA water body is assigned at least one river
+rivers_assigned %>%
+  st_set_geometry(NULL) %>%
+  count(sepa_id) %>%
+  filter(n == 0)
+
+# Check distance of assigned rivers 
+river_centroids <- st_centroid(rivers_glasgow_dissolved)
+assigned_sepa_points <- sepa_centroids[match(rivers_assigned$sepa_id, sepa_centroids$id), ]
+distances <- st_distance(river_centroids, assigned_sepa_points, by_element = TRUE)
+summary(distances)
+
+# Visual inspection of assignments
+visual_insp <-ggplot() +
+  geom_sf(data = rivers_assigned, aes(color = factor(sepa_id)), size = 0.7) +
+  geom_sf(data = glasgow_la, fill = NA, color = "black") +
+  theme_minimal() +
+  labs(title = "Rivers assigned to SEPA water bodies (Glasgow)")
+
+print(visual_insp)
+
+```
+
+## c. Percentage of groundwaters in Glasgow City assessed as having at least ‘good’ overall status
+
+### Data Loading & Cleaning
+#### Load SEPA data
+Here we load the two .csv files downloaded from SEPA. Info dataset is the same as in the above indicator. We then clean the data to keep only columns of interest.
+The data also have columns for data confidence for each measurement. We use any data confidence for now because this is the best indication we can get. Wide majority are of high confidence anyway. 
+
+In some years, SEPA hasn't conducted actual assessments for some water bodies so there is a row of "previous results carried forward". When there's no assessment for a water body for a year, we use the carried forward results. 
+
+```{r load sepa ground overall status data,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Read in the groundwaters info file
+grnd_wat_info <- read_excel(here("Data","SEPA","Glasgow_groundwaters_info.xlsx"))
+
+## Keep columns of interest (ID, AREA_SQ_KM for potential future use)
+grnd_wat_info <- grnd_wat_info %>%
+  select(ID, AREA_SQ_KM)
+
+# Read in the groundwaters overall status file
+## Read the first two rows for headers
+headers <- read_excel(here("Data", "SEPA", "Glasgow_groundwaters_overall_status.xlsx"), range = "A1:AB2", col_names = FALSE)
+
+## Read the data starting from the 3rd row
+grnd_overl_st <- read_excel(here("Data", "SEPA", "Glasgow_groundwaters_overall_status.xlsx"), skip = 2, range = "A3:AB18", col_names = FALSE)
+
+## Combine first row (years) and second row (type) to create new column names
+colnames(grnd_overl_st) <- headers %>%
+  t() %>%                    
+  apply(1, function(x) paste(na.omit(x), collapse = "_")) %>% 
+  make_clean_names()
+
+# Merge with area covered data for future use
+grnd_overl_st <- grnd_overl_st %>%
+  left_join(grnd_wat_info, by = c("id_id"="ID"))
+
+# Set empty to NA
+grnd_overl_st <- grnd_overl_st %>%
+  mutate(across(where(is.character), ~ na_if(., "(Empty)")))
+
+# Split datasets to calculated and carrier forward readings
+calculated <- grnd_overl_st %>% filter(source_source == "Calculated")
+carried    <- grnd_overl_st %>% filter(source_source == "Previous results carried forward")
+
+# Find year columns
+year_cols <- grep("^x\\d{4}_", names(grnd_overl_st), value = TRUE)
+
+# Create function to pivot both datasets to long format
+pivot_long <- function(df) {
+  df %>%
+    pivot_longer(
+      cols = all_of(year_cols),
+      names_to = c("year", "type"),
+      names_pattern = "x(\\d{4})_(.*)",
+      values_to = "value"
+    ) %>%
+    pivot_wider(
+      names_from = type,
+      values_from = value
+    ) %>%
+    mutate(year = as.integer(year))
+}
+
+# Pivot both to long format
+calculated_long <- pivot_long(calculated)
+carried_long    <- pivot_long(carried)
+
+# Fill NA values from calculated with previous results carried forward
+final_grnd_overl_st_long <- calculated_long %>%
+  left_join(
+    carried_long %>% select(id_id, year, class, confidence_of_class),
+    by = c("id_id", "year"),
+    suffix = c("_calc", "_carry")
+  ) %>%
+  mutate(
+    class = if_else(is.na(class_calc), class_carry, class_calc),
+    confidence_of_class = if_else(is.na(confidence_of_class_calc), confidence_of_class_carry, confidence_of_class_calc)
+  ) %>%
+  select(id_id, name_name, year, class) %>%
+  rename(id = id_id,
+         name = name_name)
+
+# Show table
+datatable(
+  final_grnd_overl_st_long,
+  options = list(
+    scrollX = TRUE,   
+    scrollY = "500px", 
+    pageLength = 20,   
+    lengthChange = FALSE
+  )
+)
+
+```
+
+### Calculate percentages for each year and overall status
+Here we calculate the percentage for each year and overall status for Glasgow groundwaters.
+
+NB: No moderate/high overall status groundwaters
+
+```{r calc perc all overall status grnd glasgow,  fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set class order
+class_order <- c("High","Good", "Moderate", "Poor", "Bad")
+
+# Calculate counts per class per year
+grnd_class_percent <- final_grnd_overl_st_long %>%
+  group_by(year, class) %>%
+  summarise(n = n(), .groups = "drop") %>%
+  group_by(year) %>%
+  complete(class = class_order, fill = list(n = 0)) %>%
+  mutate(
+    percent = n / sum(n)
+  ) %>%
+  select(year, class, percent) %>%
+  ungroup() %>%
+  mutate(class = factor(class, levels = class_order))
+
+# Pivot to wide format
+grnd_class_percent_wide <- grnd_class_percent %>%
+  pivot_wider(
+    names_from = year,
+    values_from = percent,
+    values_fill = 0   
+  ) %>%
+  rename("Overall Status" = class)
+
+# Format percentages 
+grnd_class_percent_wide_formatted <- grnd_class_percent_wide %>%
+  mutate(`Overall Status` = factor(`Overall Status`, levels = class_order)) %>%
+  arrange(`Overall Status`) %>%
+  mutate(across(-`Overall Status`, ~ scales::percent(., accuracy = 1)))
+
+# Create table
+grnd_class_percent_wide_formatted %>%
+  kable(
+    caption = "Percentage of Groundwaters by Overall Status (Glasgow)",
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd CYWAT3}
+
+# Set indicators metadata
+DMNCD <- "CYWAT"
+UNIT <- "Percentage"
+INDCD <- "CYWAT3"
+
+# Calculate percentage of groundwaters with at least Good status
+groundwater_good_status <- grnd_class_percent %>%
+  mutate(
+    good_or_better = class %in% c("High", "Good")
+    ) %>%
+  group_by(year) %>%
+  summarise(
+    percent_good = sum(percent[good_or_better], na.rm = TRUE) * 100,
+    .groups = "drop"
+    )
+
+# Create indicator output
+groundwater_good_status_output <- groundwater_good_status %>%
+  select(
+    year,
+    percent_good
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = percent_good
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    LA = "Glasgow City",
+    VALUE = round(VALUE, 2)
+    )
+
+# Add missing years and interpolate/extrapolate
+groundwater_good_status_output <- groundwater_good_status_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+groundwater_good_status_output <- groundwater_good_status_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Flag observed and imputed years
+real_years <- groundwater_good_status %>%
+  pull(year) %>%
+  unique() %>%
+  as.character()
+
+# Add metadata
+groundwater_good_status_output <- groundwater_good_status_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Add to indicator outputs list
+indicator_outputs <- c(
+  indicator_outputs,
+  "groundwater_good_status_output"
+  )
+
+# View final indicator
+print(groundwater_good_status_output)
+
+```
+
+### Calculate the long-term target for groundwaters overall status
+Here we join the SEPA long-term overall status targets for each water body to the assigned river network and calculate the percentage of groundwaters in Glasgow City that is expected to achieve at least Good overall status once all long-term targets are met. The targets data derive from: https://informatics.sepa.org.uk/RBMP3/. This is based on the "River basin management plan for Scotland 2021-2027". 
+
+```{r calc grndwaters longterm targets oes}
+
+# Read SEPA long-term groundwater overall status targets
+groundwater_targets <- read_excel(
+  here("Data", "SEPA", "Glasgow_groundwaters_longterm_targets.xlsx")
+)
+
+# Join targets to groundwater bodies
+groundwater_targets_joined <- final_grnd_overl_st_long %>%
+  select(id, name) %>%
+  distinct() %>%
+  left_join(
+    groundwater_targets,
+    by = c("id" = "sepa_id")
+  )
+
+# Display groundwater targets
+groundwater_targets_joined %>%
+  arrange(id) %>%
+  datatable(
+    options = list(
+      pageLength = 10,
+      scrollX = TRUE
+    ),
+    rownames = FALSE,
+    filter = "top",
+    caption = htmltools::tags$caption(
+      style = "caption-side: top; text-align: left;",
+      "Long-term Groundwater Overall Status Targets by Water Body"
+    )
+  ) %>%
+  formatStyle(
+    "target_class_oes",
+    backgroundColor = styleEqual(
+      c("High", "Good", "Moderate", "Poor", "Bad"),
+      c("#b6d7a8", "#d9f2d9", "#fff2cc", "#f4cccc", "#ea9999")
+    ),
+    fontWeight = "bold"
+  )
+
+# Calculate target indicator
+indicator_groundwater_target <- groundwater_targets_joined %>%
+  summarise(
+    total_groundwaters = n(),
+    good_groundwaters = sum(target_class_oes %in% c("High", "Good")),
+    percent_good_target = 100 * good_groundwaters / total_groundwaters
+  )
+
+# Display result
+indicator_groundwater_target
+
+# Print target message
+cat(
+  paste0(
+    "SEPA long-term target is: ",
+    round(indicator_groundwater_target$percent_good_target, 0),
+    "% of groundwaters in Glasgow City with at least Good overall status."
+  )
+)
+
+```
+
+### Plot percentage of at least good overall status groundwaters in Glasgow
+Here we plot the percentage of at least good overall status for groundwaters in Glasgow. This includes good & high overall status (none in high category in Glasgow). 
+
+```{r plot good overall status perc glasgow grnd, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Calculate % of water bodies that are Good or High per year
+plot_data <- final_grnd_overl_st_long %>%
+  filter(!is.na(class)) %>%
+  mutate(high_good = class %in% c("High", "Good")) %>%
+  group_by(year) %>%
+  summarise(
+    Percentage = mean(high_good) * 100
+  ) %>%
+  ungroup() %>%
+  mutate(year = factor(year))
+
+# Plot
+plot_overall_status <- ggplot(plot_data, aes(x = year, y = Percentage, group = 1)) +
+  geom_line(size = 1.5, color = cbPalette[1]) +
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(Percentage, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 1.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Percentage of Groundwaters with at least Good Overall Status (Glasgow)",
+    x = "\nYear",
+    y = "% of Water Bodies\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_overall_status)
+
+# Save plot
+ggsave(here("Outputs", "groundwaters_good_overall_status_glasgow.jpg"),
+       plot_overall_status, width = 20, height = 16, units = "in", dpi = 300)
+
+```
+
+# Produce message with all SEPA long-term targets
+Here we produce a message stating the long-term targets for surface waters water quality, surface waters overall status and groundwaters overall status. 
+
+```{r longterm targets message}
+
+# Produce targets message
+cat(
+  paste0(
+    "### SEPA long-term targets\n\n",
+    "- Surface waters with at least Good water quality: ",
+    round(indicator_length_weighted_target$percent_good_target, 0),
+    "%\n",
+    "- Surface waters with at least Good overall status: ",
+    round(indicator_length_weighted_overall_status_target$percent_good_target, 0),
+    "%\n",
+    "- Groundwaters with at least Good overall status: ",
+    round(indicator_groundwater_target$percent_good_target, 0),
+    "%\n"
+  )
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all SEPA indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SEPA_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SEPA_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+
+
+
+
+

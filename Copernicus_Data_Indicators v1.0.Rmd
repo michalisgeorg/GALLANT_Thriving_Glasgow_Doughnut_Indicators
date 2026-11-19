@@ -1,0 +1,510 @@
+---
+title: "Copernicus_Data_Indicators"
+author: "Michail Georgiou"
+date: "2026-03-19"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from Copernicus Satellite data.
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from Copernicus data are:
+
+*  1. Build & Protect Soil:
+  
+  *  a. Bare soil index in Glasgow
+  
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork, GGally,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven, janitor, CDSE, terra, geodata,imputeTS, openxlsx)
+
+```
+
+# Build & Protect Soil Indicators
+## a. Bare Soil Index in Glasgow
+
+Copernicus data for this indicator are downloaded using the CDSE R package which is wrapper for the Sentinel Hub API. To use this package we first need to create an account on https://shapps.dataspace.copernicus.eu/dashboard/#/ and create a client. Creating the client generates a Client-ID and a Client Secret, which we store in a txt file named "Copernicus Client Details" for easier loading. 
+
+We use the Glasgow LA boundaries to cut the satellite data and then average the remaining pixels. We use the Bare Soil Index (BSI), which is a good proxy of Soil Organic Concentration (SOC) for dry and exposed soil. We use specific bands from Sentinel-2 for this. The formula is: BSI = (B11 + B04) - (B08 + B02)/(B11 + B04) + (B08 + B02), where:
+
+  *B11: Short-wave Infrared (SWIR)
+  
+  *B08: Near-Infrared (NIR)
+  
+  *B04: Red
+  
+  *B02: Blue
+
+The resolution is 400 square meters (20m x 20m) for each pixel. 
+
+We also reduce misclassification of built-up areas as bare soil by calculating the Normalised Difference Built-up Index (NDBI) through SWIR and NIR bands: NDBI = (B11 − B08)/(B11 + B08). 
+
+High NDBI values indicate built-up surfaces (e.g., roads, concrete, rooftops). We mask these out as pixels with NDBI > 0.2 before calculating the BSI.
+
+We run this for every May (best month for dry and exposed soil in Glasgow) from 2018 to 2025. We choose pixels from the least cloudy observations in May and create a mosaic raster for each year. Most urban environments have a BSI between -0.3 and 0.3. High/Positive BSI: Shows "bright," dry, mineral-heavy soil. Low/Negative BSI: Shows "darker" soil. Higher organic matter/moisture, Soil Organic Carbon concentrations. Generally, Lower BSI = better soil quality.
+
+### Data Loading & Cleaning
+#### Load Copernicus data
+We load data for 2018-2025. Then we mask out vegetation/parks to keep bare soil. Bare Soil Index (BSI) produced here: negative = better soil. 
+
+```{r copernicus data load, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("Copernicus_Data_Indicators v1.0.rmd")
+
+# Load Copernicus client credentials
+
+## Set the txt file path
+creds_path <- here("Data", "Satellite Data", "Copernicus Client Details.txt")
+
+## Load credentials (1st line ID, 2nd line Secret)
+creds <- readLines(creds_path)
+
+## Clean up and store credentials
+client_id <- gsub(".*: ", "", creds[1])
+client_secret <- gsub(".*: ", "", creds[2])
+
+# Authenticate on Copernicus client
+OAuthClient <- GetOAuthClient(id = client_id, secret = client_secret)
+
+# Get Glasgow LA boundaries
+
+## Download geodata for all UK
+uk_admin <- gadm(country = "GBR", level = 2, path = tempdir())
+
+## Keep Glasgow boundaries only
+glasgow_sf <- st_as_sf(uk_admin[uk_admin$NAME_2 == "Glasgow City", ])
+
+# Set the years to analyse
+years <- 2018:2025
+
+# Create df to store results
+results_df <- data.frame(Year = years, Mean_SOC_Index = NA_real_)
+
+# Create list to store rasters 
+bsi_list <- list()
+
+# Run a loop for each year from 2018 
+for (i in seq_along(years)) {
+  
+  yr <- years[i]
+  message(paste("Processing Glasgow BSI for Year:", yr))
+  
+  # Create time window to avoid cloudy days in May
+  start_date <- paste0(yr, "-05-01")
+  end_date   <- paste0(yr, "-05-31")
+  
+  ras <- GetImage(
+    aoi = glasgow_sf,
+    time_range = c(start_date, end_date),
+    collection = "sentinel-2-l2a",
+    resolution = 20,
+    client = OAuthClient,
+    mosaicking_order = "leastCC", # choose the least cloudy image
+    script = "return [B02, B04, B08, B11]" # set specific bands we're interested in
+  )
+  
+  # Calculate BSI
+  bsi <- ((ras[[4]] + ras[[2]]) - (ras[[3]] + ras[[1]])) /
+         ((ras[[4]] + ras[[2]]) + (ras[[3]] + ras[[1]]))
+  
+  # Exclude built-up areas with NDBI
+  ndbi <- (ras[[4]] - ras[[3]]) / (ras[[4]] + ras[[3]])  
+  bsi[ndbi > 0.2] <- NA  
+  
+  # Store raster 
+  bsi_list[[as.character(yr)]] <- bsi
+  
+  stats <- extract(bsi, vect(glasgow_sf), fun = mean, na.rm = TRUE) # Calculate mean for Glasgow LA
+  
+  results_df$Mean_SOC_Index[i] <- stats[1, 2]
+}
+
+# Rename columns
+names(results_df)[names(results_df) == "Mean_SOC_Index"] <- "Mean_BSI"
+
+# Create results table
+results_df %>%
+  kable(
+    caption = "Mean Bare Soil Index (BSI) for Glasgow by Year",
+    digits = 3,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Plot BSI Indicator
+Here we plot the Bare Soil Index for Glasgow. 
+
+```{r plot BSI, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set base font size and colour palette
+base_font_size <- 26
+cbPalette <- c("#009E73", "black", "#E69F00", "#999999",
+               "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513")
+
+# Prepare data 
+plot_data <- results_df
+
+# Plot
+plot_bsi <- ggplot(plot_data, aes(x = Year, y = Mean_BSI)) +
+  geom_line(color = cbPalette[1], size = 1.5) +
+  geom_point(color = cbPalette[1], size = 3) +
+  geom_text_repel(
+    aes(label = round(Mean_BSI, 3)),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 0.02,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    limits = c(-1, 1),
+    breaks = seq(-1, 1, by = 0.2)
+  ) +
+  labs(
+    title = "Mean Bare Soil Index (BSI) for Glasgow",
+    x = "\nYear",
+    y = "Mean BSI (-1 = higher organic matter/moisture, 1 = bare soil)\n",
+    color = ""
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_bsi)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "glasgow_bsi_yearly.jpg"),
+  plot_bsi,
+  width = 20,
+  height = 16,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Perform checks
+Here we perform a number of checks on the produced Bare Soil Index for Glasgow.
+  *1. Box plot to check the distribution of values for each pixel each year for Glasgow
+  *2. Table to check the number of pixels identified as bare soil (BSI > 0) in Glasgow each year
+  *3. Plot of the proportion of pixels identified as bare soil in Glasgow each year
+  *4. Map 2018 and 2025 to check the spatial distribution of bare soil in Glasgow
+
+```{r bsi_checks glasgow}
+
+# Combine all pixel values in one df
+all_pixels <- do.call(rbind, lapply(names(bsi_list), function(yr) {
+  
+  # Get BSI values from filtered raster
+  bsi_vals <- as.vector(values(bsi_list[[yr]]))  
+  
+  data.frame(
+    Year = yr,
+    BSI = bsi_vals
+  )
+}))
+
+# Remove NA values (built-up areas were masked in previous code block through NDBI)
+all_pixels <- all_pixels %>% dplyr::filter(!is.na(BSI))
+
+# Create a box plot to check distribution
+plot_box <- ggplot(all_pixels, aes(x = Year, y = BSI)) +
+  geom_boxplot(fill = "#009E73") +
+  labs(
+    title = "Distribution of BSI Values per Year",
+    x = "Year",
+    y = "BSI"
+  ) +
+  theme_minimal()
+
+# Show plot box
+print(plot_box)
+
+# Identify pixels marked as bare soil (threshold > 0 )
+bare_stats <- all_pixels %>%
+  dplyr::mutate(Bare = ifelse(BSI > 0, 1, 0)) %>%
+  dplyr::group_by(Year) %>%
+  dplyr::summarise(
+    Bare_Soil_Pixels = sum(Bare),
+    Total_Pixels = dplyr::n(),
+    Proportion_Bare = Bare_Soil_Pixels / Total_Pixels
+  )
+
+# Show table
+knitr::kable(bare_stats, digits = 3,
+             caption = "Bare Soil Pixel Statistics by Year")
+
+# Plot trend of bare soil proportion in Glasgow
+plot_prop <- ggplot(bare_stats, aes(x = Year, y = Proportion_Bare, group = 1)) +
+  geom_line(color = "#D55E00", size = 1.5) +
+  geom_point(color = "#D55E00", size = 3) +
+  ggrepel::geom_text_repel(
+    aes(label = round(Proportion_Bare, 3)),
+    nudge_y = 0.01,
+    size = 5,
+    segment.color = NA
+  ) +
+  scale_y_continuous(
+    limits = c(0, 1),
+    breaks = seq(0, 1, by = 0.1)
+  ) +
+  labs(
+    title = "Proportion of Bare Soil Pixels",
+    x = "Year",
+    y = "Proportion"
+  ) +
+  theme_minimal()
+
+# Show plot
+print(plot_prop)
+
+# Spatial maps with pixels identified as bare soil for 2018 and 2025
+## Set the year to map
+years_to_map <- c("2018", "2025")
+
+## Create loop to produce maps for the selected years
+for (yr in years_to_map) {
+  
+  bsi <- bsi_list[[yr]]
+  
+  bsi_small <- terra::aggregate(bsi, fact = 5)
+  
+  bsi_df <- as.data.frame(bsi_small, xy = TRUE, na.rm = TRUE)
+  
+  names(bsi_df)[3] <- "BSI"
+  
+  bsi_df$Bare <- ifelse(bsi_df$BSI > 0, "Bare soil", "Other")
+  
+  p <- ggplot() +
+    geom_raster(data = bsi_df, aes(x = x, y = y, fill = BSI)) +
+    scale_fill_viridis_c(limits = c(-1, 1), name = "BSI") +
+    
+    geom_raster(
+      data = subset(bsi_df, Bare == "Bare soil"),
+      aes(x = x, y = y),
+      fill = "red",
+      alpha = 0.5
+    ) +
+    
+    geom_sf(data = glasgow_sf, fill = NA, colour = "black") +
+    
+    labs(title = paste("Spatial BSI with Bare Soil Overlay - Glasgow", yr),
+         subtitle = "Built-up areas masked out") +
+    theme_minimal()
+  
+  print(p)
+}
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd BLDSOL1}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Create function to impute missing years (not used here, but for consistency)
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Set indicators metadata
+DMNCD <- "BLDSOL"
+INDCD <- "BLDSOL1"
+UNIT <- "Index"
+
+
+# Create BSI indicator output
+bsi_output <- results_df %>%
+  select(
+    Year,
+    Mean_BSI
+    ) %>%
+  rename(
+    YEAR = Year,
+    VALUE = Mean_BSI
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR),
+    LA = "Glasgow City"
+    )
+
+
+# Add missing years and interpolate/extrapolate
+bsi_output <- bsi_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2025),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Flag real years
+real_years <- results_df %>%
+  pull(Year) %>%
+  as.character()
+
+# Add metadata
+bsi_output <- bsi_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "bsi_output"
+  )
+
+# View final output
+print(bsi_output)
+
+```
+
+# Combine all outputs in one file
+Here we combine all Copernicus indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for imputed/real+imputed values"**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  intersect(ls(envir = .GlobalEnv)) %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "Copernicus_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "Copernicus_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+

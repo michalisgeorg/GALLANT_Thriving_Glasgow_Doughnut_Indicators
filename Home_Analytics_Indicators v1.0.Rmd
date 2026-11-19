@@ -1,0 +1,744 @@
+---
+title: "Home_Analytics_Indicators"
+author: "Michail Georgiou"
+date: "2026-09-18"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from the Home Analytics (HA) data. 
+
+The original HA datasets have been provided to Nick Bailey by the GCC. 
+
+Indicators constructed here with the HA data are: 
+
+*  1. Energy - Building infrastructure and heat demand:
+  
+  *  a. Percentage of homes with clean (electric) heating in Glasgow.
+  
+*  2. Housing - Conditions of homes:
+  
+  *  a. Percentage of homes with an EPC band at C or above
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork, GGally,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly,imputeTS, openxlsx)
+
+```
+
+# Home Analytics Data Loading & Cleaning
+
+Here we load and clean the data from the .xlsx file provided by GCC, named "Glasgow_UoG_Retrofit_CIC.xlsx". For more info on data cleaning, see code below. 
+
+```{r epc data load}
+
+# Set directory for "here" package
+here::i_am("Home_Analytics_Indicators v1.0.rmd")
+
+# Load HA data .xlsx file
+ha_data <- read.xlsx(
+  here("Data", "Home Analytics", "Glasgow_UoG_Retrofit_CIC.xlsx"),
+  startRow = 2
+  )
+
+# Remove pre-1919 flats
+## Set property types to be classified as flats
+flat_types <- c(
+  "Block of flats",
+  "Flat in mixed use building",
+  "Small block of flats/dwelling converted in to flats",
+  "Large block of flats"
+)
+
+## Remove pre-1919 flats
+ha_data <- ha_data[
+  !(ha_data$Property.type %in% flat_types &
+    ha_data$Property.age == "Pre-1919"),
+]
+
+# Remove invalid dates (-1 values)
+ha_data_epc <- ha_data[ha_data$EPC.Lodgement.Date != "-1", ]
+
+# Convert EPC lodgement date column to date type
+ha_data_epc$EPC.Lodgement.Date <- as.Date(
+  ha_data_epc$EPC.Lodgement.Date,
+  format = "%Y-%m-%d"
+)
+
+# Create a year column for EPC lodgement
+ha_data_epc$EPC.Lodgement.Year <- as.integer(
+  format(
+    ha_data_epc$EPC.Lodgement.Date,
+    "%Y"
+    )
+  )
+
+# Keep entries from 2014 onwards up to 2025
+ha_data_epc <- ha_data_epc[
+  ha_data_epc$EPC.Lodgement.Year %in% 2014:2025,
+  ]
+
+```
+
+# Energy
+
+## Electric Heating
+Here we calculate the percentage of homes with clean (electric) heating in Glasgow. 
+We first calculate the annual number of properties with a valid EPC lodgement date with electric heating. Then, we calculate the cumulative numbers and percentages for each year.  
+
+We take a calibration step using an adjustment factor to all annual values: Adjusted value = Original value × ([overall value across the HA dataset]/[2025 value in the series]).
+
+```{r calculate electric heating}
+
+# Calculate annual number of properties with electric heating
+ha_electric_annual <- ha_data_epc %>%
+    group_by(EPC.Lodgement.Year) %>%
+    summarise(
+        n_homes = n(),
+        n_electric = sum(
+            Main.fuel.type == "Electricity",
+            na.rm = TRUE
+        ),
+        .groups = "drop"
+    ) %>%
+    arrange(EPC.Lodgement.Year)
+
+# Calculate cumulative totals
+ha_electric_cumulative <- ha_electric_annual %>%
+    mutate(
+        cumulative_homes = cumsum(n_homes),
+        cumulative_electric = cumsum(n_electric)
+    )
+
+# Calculate cumulative percentage of homes with electric heating
+ha_electric_cumulative <- ha_electric_cumulative %>%
+    mutate(
+        pct_electric = 100 * cumulative_electric / cumulative_homes
+    )
+
+# Calculate the Home Analytics benchmark (all dataset excluding pre-1919 flats)
+ha_benchmark <- ha_data %>%
+    summarise(
+        n_homes = n(),
+        n_electric = sum(
+            Main.fuel.type == "Electricity",
+            na.rm = TRUE
+        ),
+        pct_electric = 100 * n_electric / n_homes
+    )
+
+# Extract the overall HA benchmark value
+ha_benchmark_value <- ha_benchmark$pct_electric
+
+# Get the 2025 value from the series to be adjusted
+series_2025_value <- ha_electric_cumulative %>%
+    filter(EPC.Lodgement.Year == 2025) %>%
+    pull(pct_electric)
+
+# Calculate the calibration factor
+adjustment_factor <- ha_benchmark_value / series_2025_value
+
+# Apply the calibration factor to the whole series
+ha_electric_cumulative <- ha_electric_cumulative %>%
+    mutate(
+        pct_electric_original = pct_electric,
+        pct_electric = pct_electric * adjustment_factor
+    )
+
+# View benchmark, adjustment factor and calibrated series
+print(ha_benchmark)
+print(adjustment_factor)
+
+# Create table
+ha_final_table <- ha_electric_cumulative %>%
+    select(
+        Year = EPC.Lodgement.Year,
+        `Cumulative homes` = cumulative_homes,
+        `Cumulative electric homes` = cumulative_electric,
+        `Original %` = pct_electric_original,
+        `Adjusted %` = pct_electric
+    )
+
+# Show table
+ha_final_table %>%
+    kable(
+        format = "html",
+        digits = c(0, 0, 0, 2, 2),
+        align = c("c", "r", "r", "r", "r"),
+        caption = "Percentage of homes with clean (electric) heating in Glasgow"
+    ) %>%
+    kable_styling(
+        bootstrap_options = c("striped", "hover", "condensed"),
+        full_width = FALSE,
+        position = "center"
+    ) %>%
+    column_spec(1, bold = TRUE) %>%
+    column_spec(4:5, width = "110px")
+
+```
+
+# Produce CSV output for Digital Doughnut
+Here we produce the values to be included in the Digital Doughnut. 
+This is ENER3 - Homes with clean (electric) heating in Glasgow. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r DD ENER3}
+
+# Remove 2025 value (DD is up to 2024)
+ha_electric_cumulative <- ha_electric_cumulative %>%
+  filter(!EPC.Lodgement.Year == "2025")
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Indicator metadata
+DMNCD <- "ENER"
+UNIT <- "Percentage"
+INDCD <- "ENER3"
+
+# Create table with homes with electric heating
+heating_output <- ha_electric_cumulative %>%
+  mutate(
+    YEAR = EPC.Lodgement.Year,
+    VALUE = pct_electric,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    YEAR,
+    LA,
+    VALUE
+  )
+
+# Change year format
+heating_output <- heating_output %>%
+  mutate(
+    YEAR = as.character(YEAR)
+  )
+
+# Add missing years and interpolate/extrapolate
+heating_output <- heating_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0 and 100
+heating_output <- heating_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Flag real vs imputed years
+real_years <- ha_electric_cumulative %>%
+  pull(EPC.Lodgement.Year) %>%
+  as.character()
+
+# Add metadata
+heating_output <- heating_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "heating_output"
+  )
+
+# View final output
+print(heating_output)
+
+```
+
+### Plot % of homes with electric heating in Glasgow
+Here we plot the cumulative percentage of homes with electric heating in Glasgow from 2014 to 2024.
+
+```{r plot electric heating Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set base font size and colour palette
+base_font_size <- 26
+
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Prepare data for plotting
+plot_data_heating <- ha_electric_cumulative %>%
+  select(
+    EPC.Lodgement.Year,
+    pct_electric
+  ) %>%
+  mutate(
+    heating_type = "Electric"
+  )
+
+# Static plot
+plot_heating_labels <- ggplot(
+  plot_data_heating,
+  aes(
+    x = EPC.Lodgement.Year,
+    y = pct_electric,
+    color = heating_type
+  )
+) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(pct_electric, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 0.5,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_x_continuous(
+    breaks = seq(
+      min(plot_data_heating$EPC.Lodgement.Year),
+      max(plot_data_heating$EPC.Lodgement.Year),
+      by = 1
+    )
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 20)
+  ) +
+  scale_color_manual(
+    values = cbPalette[1]
+  ) +
+  labs(
+    title = "Percentage of Homes with Electric Heating in Glasgow",
+    x = "\nYear",
+    y = "% of Homes\n",
+    color = "Heating Type"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_heating_labels)
+
+# Save plot
+ggsave(
+  here("Outputs", "cumulative_electric_heating_glasgow.jpg"),
+  plot_heating_labels,
+  width = 20,
+  height = 16,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Housing
+
+## EPC Bands
+Here we calculate the percentage of homes with an EPC band at C or above in Glasgow. 
+
+We use the exact same steps as in the previous indicator above. 
+
+```{r calculate epc bands}
+
+# Calculate annual number of properties with EPC rating C or above
+ha_epc_cplus_annual <- ha_data_epc %>%
+  group_by(EPC.Lodgement.Year) %>%
+  summarise(
+    n_homes = n(),
+    n_cplus = sum(
+      `Current.energy.efficiency.(SAP).rating.band` %in% c("A-B", "C"),
+      na.rm = TRUE
+    ),
+    .groups = "drop"
+  ) %>%
+  arrange(EPC.Lodgement.Year)
+
+# Calculate cumulative totals
+ha_epc_cplus_cumulative <- ha_epc_cplus_annual %>%
+  mutate(
+    cumulative_homes = cumsum(n_homes),
+    cumulative_cplus = cumsum(n_cplus)
+  )
+
+# Calculate cumulative percentage of homes at EPC rating C or above
+ha_epc_cplus_cumulative <- ha_epc_cplus_cumulative %>%
+  mutate(
+    pct_cplus = 100 * cumulative_cplus / cumulative_homes
+  )
+
+# Calculate the Home Analytics benchmark
+# (all dataset excluding pre-1919 flats)
+ha_cplus_benchmark <- ha_data %>%
+  summarise(
+    n_homes = n(),
+    n_cplus = sum(
+      `Current.energy.efficiency.(SAP).rating.band` %in% c("A-B", "C"),
+      na.rm = TRUE
+    ),
+    pct_cplus = 100 * n_cplus / n_homes
+  )
+
+# Extract the overall HA benchmark value
+ha_cplus_benchmark_value <- ha_cplus_benchmark$pct_cplus
+
+# Get the 2025 value from the series to be adjusted
+series_2025_cplus_value <- ha_epc_cplus_cumulative %>%
+  filter(EPC.Lodgement.Year == 2025) %>%
+  pull(pct_cplus)
+
+# Calculate the calibration factor
+cplus_adjustment_factor <-
+  ha_cplus_benchmark_value / series_2025_cplus_value
+
+# Apply the calibration factor to the whole series
+ha_epc_cplus_cumulative <- ha_epc_cplus_cumulative %>%
+  mutate(
+    pct_cplus_original = pct_cplus,
+    pct_cplus = pct_cplus * cplus_adjustment_factor
+  )
+
+# View values
+print(ha_cplus_benchmark)
+print(cplus_adjustment_factor)
+
+# Create table
+ha_cplus_final_table <- ha_epc_cplus_cumulative %>%
+  select(
+    Year = EPC.Lodgement.Year,
+    `Cumulative homes` = cumulative_homes,
+    `Cumulative homes at C or above` = cumulative_cplus,
+    `Original %` = pct_cplus_original,
+    `Adjusted %` = pct_cplus
+  )
+
+# Show table
+ha_cplus_final_table %>%
+  kable(
+    format = "html",
+    digits = c(0, 0, 0, 2, 2),
+    align = c("c", "r", "r", "r", "r"),
+    caption = "Percentage of homes with an EPC rating of C or above in Glasgow"
+  ) %>%
+  kable_styling(
+    bootstrap_options = c("striped", "hover", "condensed"),
+    full_width = FALSE,
+    position = "center"
+  ) %>%
+  column_spec(1, bold = TRUE) %>%
+  column_spec(4:5, width = "110px")
+
+```
+
+# Produce CSV output for Digital Doughnut
+## ENER4: Homes with EPC rating C or above in Glasgow
+
+```{r DD HOUS3}
+
+# Remove 2025 value (DD is up to 2024)
+ha_epc_cplus_cumulative <- ha_epc_cplus_cumulative %>%
+  filter(EPC.Lodgement.Year != 2025)
+
+# Indicator metadata
+DMNCD <- "HOUS"
+UNIT <- "Percentage"
+INDCD <- "HOUS3"
+
+# Create table with homes at EPC rating C or above
+epc_cplus_output <- ha_epc_cplus_cumulative %>%
+  mutate(
+    YEAR = EPC.Lodgement.Year,
+    VALUE = pct_cplus,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    YEAR,
+    LA,
+    VALUE
+  )
+
+# Change year format
+epc_cplus_output <- epc_cplus_output %>%
+  mutate(
+    YEAR = as.character(YEAR)
+  )
+
+# Add missing years and interpolate/extrapolate
+epc_cplus_output <- epc_cplus_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0 and 100
+epc_cplus_output <- epc_cplus_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Flag real years
+real_years <- ha_epc_cplus_cumulative %>%
+  pull(EPC.Lodgement.Year) %>%
+  as.character()
+
+# Add metadata
+epc_cplus_output <- epc_cplus_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "epc_cplus_output"
+)
+
+# View final output
+print(epc_cplus_output)
+
+```
+
+### Plot % of homes with an EPC rating at C or above in Glasgow
+Here we plot the percentage of homes with an EPC rating at C or above in Glasgow from 2014 to 2024.
+
+```{r plot epc cplus Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set base font size and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999",
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"
+)
+
+# Prepare data for plotting
+plot_data_epc_cplus <- ha_epc_cplus_cumulative %>%
+  select(EPC.Lodgement.Year, pct_cplus) %>%
+  mutate(
+    indicator = "EPC Rating C or Above"
+  )
+
+# Plot
+plot_epc_cplus_labels <- ggplot(
+  plot_data_epc_cplus,
+  aes(
+    x = EPC.Lodgement.Year,
+    y = pct_cplus,
+    color = indicator
+  )
+) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(
+    aes(label = paste0(round(pct_cplus, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 3,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_x_continuous(
+    breaks = seq(
+      min(plot_data_epc_cplus$EPC.Lodgement.Year),
+      max(plot_data_epc_cplus$EPC.Lodgement.Year),
+      by = 1
+    )
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  scale_color_manual(values = cbPalette[1]) +
+  labs(
+    title = "Percentage of Homes with an EPC Rating of C or Above in Glasgow",
+    x = "\nYear",
+    y = "% of Homes\n",
+    color = ""
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.title = element_text(size = 24),
+    legend.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_epc_cplus_labels)
+
+# Save plot
+ggsave(
+  here("Outputs", "epc_cplus_glasgow.jpg"),
+  plot_epc_cplus_labels,
+  width = 20,
+  height = 16,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all Energy indicators into one file to be used in the Glasgow Digital Doughnut.
+
+**Notes: We produce separate files for imputed/imputed + real values.**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  intersect(ls(envir = .GlobalEnv)) %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "HA_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "HA_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real")
+)
+
+```

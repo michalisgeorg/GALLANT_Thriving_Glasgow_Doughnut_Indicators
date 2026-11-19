@@ -1,0 +1,2324 @@
+---
+title: "GHS_Indicators"
+author: "Michail Georgiou"
+date: "2025-05-14"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from the Glasgow Household Survey.
+
+A description of the Glasgow Household Survey (GHS) can be found in the relevant pdf files here: https://www.glasgow.gov.uk/article/5593/Glasgow-Household-Survey-GHS 
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from the GHS are (Under Development):
+
+*  1. Food:
+  
+  *  a. Percentage of people who consider food cost among the two or three biggest financial concerns for their household.
+
+*  2. Housing: 
+
+  *  a. Percentage of people who consider rent or mortgage costs among the two or three biggest financial concerns for their household. (NOT USED IN DIGITAL DOUGHNUT)
+  
+*  3. Energy: 
+
+  *  a. Percentage of people who consider the cost of gas and electricity among the two or three biggest financial concerns for their household.
+
+*  4. Culture:
+
+  *  a. Percentage of Glasgow residents satisfied with sports and leisure centres. (NOT USED IN DIGITAL DOUGHNUT)
+  
+*  5. Education:
+
+  *  a. Percentage of Glasgow residents satisfied with primary schools. (NOT USED IN DIGITAL DOUGHNUT)
+  
+  *  b. Percentage of Glasgow residents satisfied with secondary schools. (NOT USED IN DIGITAL DOUGHNUT)
+  
+*  6. Community:
+
+  *  a. Percentage of Glasgow residents satisfied with local community centres.
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven,imputeTS, openxlsx)
+
+```
+
+# GHS Data Loading
+Here we load the GHS data. Datasets have been acquired from GCC through UBDC and include data from 2019 to 2024 with the exception of the 2020 year. All files are .sav and have been stored with standardised names based on the year of each dataset. Example: GHS 2019, GHS 2021, ... , GHS 2024
+
+Documentation for each year's survey is available through https://www.glasgow.gov.uk/article/5593/Glasgow-Household-Survey-GHS and the relevant pdf files. 
+
+```{r SHS data load}
+
+# Create a function to load the data in a list
+load_ghs_data <- function(years = 2019:2024) {
+
+  ghs_list <- list()
+
+  for (year in years) {
+    file_path <- here("data", "Glasgow Household Survey", paste0("GHS ", year, ".sav"))
+
+    if (file.exists(file_path)) {
+      message("Loading: ", file_path)
+
+      ghs_list[[as.character(year)]] <- suppressWarnings(
+        read_sav(file_path)
+      )
+    } else {
+      warning("File not found: ", file_path)
+    }
+  }
+
+  return(ghs_list)
+}
+
+# Load data
+ghs_data <- load_ghs_data()
+
+
+```
+
+# Create Food Indicators
+Here we create food indicators for each household in the GHS in Glasgow. 
+
+There is 1 food indicator: 
+*    a. Food cost (Percentage of people who consider food cost among the two or three biggest financial concerns for their household)
+
+This is based on the following question of the GHS survey:
+* a --> Food cost: "Here is a list of concerns people may have in the current economic climate. Which
+are the two or three biggest concerns for your household?"
+
+List of possible responses: 
+A) Threat of homelessness; 
+B) Threat of redundancy ;
+C) Reduction in working hours; 
+D) Lack of employment opportunities; 
+E) Lack of in-work progression; 
+F) Cost of gas and electricity; 
+G) Bereavement costs; 
+H) Loss of interest in savings account(s); 
+I) Drop in share values;
+J) Food cost; 
+K) Petrol costs; 
+L) Mortgage costs; 
+M) Value of property; 
+N) Rent cost;
+O) Child Care costs; 
+P) Cost of Council Tax; 
+Q) Cost of holidays; 
+R) Cost incurred during school holidays; 
+Don’t Know; 
+None of these; 
+Refused;
+
+The question code is different for each year and only asked in 2022 and 2024 surveys: 
+2019: Not asked
+2021: Not asked
+2022: Q32a1, Q32a2, Q32a3
+2023: Not asked
+2024: Q611_1, Q611_2, Q611_3 
+
+## Food Cost
+
+### Prepare a dataframe to calculate share of food cost concern for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who consider food cost to be among the two or three biggest financial concerns for their households. We remove NAs for accurate totals. 
+
+```{r food cost share glasgow prep, out.width = "80%"}
+
+# Set years that include the question
+ghs_years <- c("2022", "2024")
+
+# Set variables for each year
+food_question_vars <- list(
+  "2022" = c("Q32a1", "Q32a2", "Q32a3"),
+  "2024" = c("Q611_1", "Q611_2", "Q611_3")
+)
+
+# Set label for food cost
+food_cost_label <- "J - Food cost"
+
+# Create an empty df
+food_cost_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  question_vars <- food_question_vars[[year]]
+
+  if (!is.null(dataset)) {
+    if (!all(question_vars %in% names(dataset))) {
+      warning(paste("Missing variable in year", year))
+      next
+    }
+
+    label_vars <- lapply(question_vars, function(var) as_factor(dataset[[var]]))
+
+    food_concern <- do.call(mapply, c(
+      FUN = function(...) {
+        responses <- c(...)
+        valid_responses <- responses[!is.na(responses)]
+        if (length(valid_responses) == 0) {
+          return(NA)  
+        }
+        food_cost_label %in% valid_responses
+      },
+      label_vars
+    ))
+
+    sub_df <- dataset %>%
+      select(WEIGHT) %>%
+      mutate(
+        Year = year,
+        Food_Cost_Concern = food_concern,
+        Weight = WEIGHT
+      ) %>%
+      select(Year, Food_Cost_Concern, Weight)
+
+    food_cost_df <- bind_rows(food_cost_df, sub_df)
+  }
+}
+
+# Summary table
+food_cost_summary_raw <- food_cost_df %>%
+  filter(!is.na(Food_Cost_Concern)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    selected_food_cost = sum(Food_Cost_Concern),
+    .groups = "drop"
+  )
+
+# Print table
+print(food_cost_summary_raw)
+
+```
+
+### Calculate the share of food cost concern indicator for Glasgow
+Here we calculate the percentage of households who consider food cost to be among the two or three biggest financial concerns for their households. 
+We remove people who did not answer the question (NA answers).
+
+```{r food cost share glasgow calc, out.width= "80"}
+
+# Remove NAs 
+food_cost_clean <- food_cost_df %>%
+  filter(!is.na(Food_Cost_Concern)) %>%
+  mutate(
+    Food_Cost_Concern = factor(Food_Cost_Concern, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design 
+food_design <- svydesign(
+  ids = ~1,  
+  strata = ~Year,
+  weights = ~Weight,
+  data = food_cost_clean
+)
+
+# Calculate percentages
+survey_food_results <- svyby(
+  ~I(Food_Cost_Concern == TRUE),
+  ~Year,
+  food_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format data
+survey_food_clean <- survey_food_results %>%
+  rename(
+    prop_selected_food = `I(Food_Cost_Concern == TRUE)TRUE`,
+    se_selected_food = `se.I(Food_Cost_Concern == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Food Cost %` = round(prop_selected_food * 100, 2)
+  ) %>%
+  select(
+    Year, `Food Cost %`
+  )
+
+# Create table
+survey_food_clean %>%
+  kable(
+    caption = "HHs with 'Food Cost' among their 2-3 Top Financial Concerns",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd FOOD2}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "FOOD"
+UNIT <- "Percentage"
+INDCD <- "FOOD2"
+
+# Prepare indicator data 
+food_cost_output <- survey_food_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Food Cost %`
+    )
+
+# Create rows for all years (2015-2024)
+food_cost_output <- food_cost_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+food_cost_output <- food_cost_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years
+food_cost_output <- food_cost_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  )
+
+# Add metadata 
+food_cost_indicator <- food_cost_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "food_cost_indicator"
+)
+
+# View final output
+print(food_cost_indicator)
+
+```
+
+### Plot the share of food cost concern indicator for Glasgow
+Here we plot the percentage of households who consider food cost to be among the two or three biggest financial concerns for their households over time. Currently we have data for 2022 and 2024 only. 
+
+```{r food cost share glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#E69F00", "black","#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"  
+)
+
+# Set font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_food_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"  
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Food Cost %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+  aes(label = paste0(round(`Food Cost %`, 2), "%")),
+  vjust = -1.2,
+  size = 4
+) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+  limits = c(0, 100),
+  breaks = seq(0, 100, by = 20),
+  labels = scales::percent_format(scale = 1, accuracy = 1)
+) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Food Cost among 2-3 Top Financial Concerns",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_food_cost_concern.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Create Housing Indicators (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+Here we create housing indicators for each household in the GHS in Glasgow. 
+
+There is 1 housing indicator: 
+*    a. Rent cost (Percentage of HHs who consider rent or mortgage costs among the 2-3 biggest financial concerns for their household.)
+
+This is based on the following question of the GHS survey:
+* a --> Rent cost: "Here is a list of concerns people may have in the current economic climate. Which
+are the two or three biggest concerns for your household?"
+
+List of possible responses: 
+A) Threat of homelessness; 
+B) Threat of redundancy ;
+C) Reduction in working hours; 
+D) Lack of employment opportunities; 
+E) Lack of in-work progression; 
+F) Cost of gas and electricity; 
+G) Bereavement costs; 
+H) Loss of interest in savings account(s); 
+I) Drop in share values;
+J) Food cost; 
+K) Petrol costs; 
+L) Mortgage costs; 
+M) Value of property; 
+N) Rent cost;
+O) Child Care costs; 
+P) Cost of Council Tax; 
+Q) Cost of holidays; 
+R) Cost incurred during school holidays; 
+Don’t Know; 
+None of these; 
+Refused;
+
+The question code is different for each year and only asked in 2022 and 2024 surveys: 
+2019: Not asked
+2021: Not asked
+2022: Q32a1, Q32a2, Q32a3
+2023: Not asked
+2024: Q611_1, Q611_2, Q611_3 
+
+## Rent or Mortgage Costs (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+
+### Prepare a dataframe to calculate share of rent cost concern for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who consider rent or mortgage costs to be among the two or three biggest financial concerns for their households. We remove NAs for accurate totals. 
+
+```{r rent cost share glasgow prep, out.width = "80%"}
+
+# Set years that include the question
+ghs_years <- c("2022", "2024")
+
+# Set variables for each year
+rent_question_vars <- list(
+  "2022" = c("Q32a1", "Q32a2", "Q32a3"),
+  "2024" = c("Q611_1", "Q611_2", "Q611_3")
+)
+
+# Set labels for rent and mortgage costs
+rent_cost_label <- "N - Rent cost"
+mortgage_cost_label <- "L - Mortgage costs"
+
+# Create an empty df
+rent_cost_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  question_vars <- rent_question_vars[[year]]
+
+  if (!is.null(dataset)) {
+    if (!all(question_vars %in% names(dataset))) {
+      warning(paste("Missing variable in year", year))
+      next
+    }
+
+    label_vars <- lapply(question_vars, function(var) as_factor(dataset[[var]]))
+
+    rent_concern <- do.call(mapply, c(
+      FUN = function(...) {
+        responses <- c(...)
+        valid_responses <- responses[!is.na(responses)]
+        if (length(valid_responses) == 0) {
+          return(NA)  
+        }
+        rent_cost_label %in% valid_responses | mortgage_cost_label %in% valid_responses
+      },
+      label_vars
+    ))
+
+    sub_df <- dataset %>%
+      select(WEIGHT) %>%
+      mutate(
+        Year = year,
+        rent_Cost_Concern = rent_concern,
+        Weight = WEIGHT
+      ) %>%
+      select(Year, rent_Cost_Concern, Weight)
+
+    rent_cost_df <- bind_rows(rent_cost_df, sub_df)
+  }
+}
+
+# Summary table
+rent_cost_summary_raw <- rent_cost_df %>%
+  filter(!is.na(rent_Cost_Concern)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    selected_rent_cost = sum(rent_Cost_Concern),
+    .groups = "drop"
+  )
+
+# Print table
+print(rent_cost_summary_raw)
+
+```
+
+### Calculate the share of rent cost concern indicator for Glasgow
+Here we calculate the percentage of households who consider rent or mortgage costs to be among the two or three biggest financial concerns for their households. 
+We remove people who did not answer the question (NA answers).
+
+```{r rent cost share glasgow calc, out.width= "80"}
+
+
+# Remove NAs 
+rent_cost_clean <- rent_cost_df %>%
+  filter(!is.na(rent_Cost_Concern)) %>%
+  mutate(
+    rent_Cost_Concern = factor(rent_Cost_Concern, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design 
+rent_design <- svydesign(
+  ids = ~1,  
+  strata = ~Year,
+  weights = ~Weight,
+  data = rent_cost_clean
+)
+
+# Calculate percentages
+survey_rent_results <- svyby(
+  ~I(rent_Cost_Concern == TRUE),
+  ~Year,
+  rent_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format data
+survey_rent_clean <- survey_rent_results %>%
+  rename(
+    prop_selected_rent = `I(rent_Cost_Concern == TRUE)TRUE`,
+    se_selected_rent = `se.I(rent_Cost_Concern == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Rent or Mortgage Cost %` = round(prop_selected_rent * 100, 2)
+  ) %>%
+  select(
+    Year, `Rent or Mortgage Cost %`
+  )
+
+# Create table
+survey_rent_clean %>%
+  kable(
+    caption = "HHs with Rent or Mortgage Costs among their 2-3 Top Financial Concerns",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (REPLACED AND NOT IN DD)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd HOUS2}
+
+# Set indicators metadata
+DMNCD <- "HOUS"
+UNIT <- "Percentage"
+INDCD <- "HOUS2"
+
+# Prepare indicator data
+rent_mortgage_cost_output <- survey_rent_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Rent or Mortgage Cost %`
+  )
+
+# Create rows for all years (2015-2024)
+rent_mortgage_cost_output <- rent_mortgage_cost_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+rent_mortgage_cost_output <- rent_mortgage_cost_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years
+rent_mortgage_cost_output <- rent_mortgage_cost_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  )
+
+# Add metadata
+rent_mortgage_cost_indicator <- rent_mortgage_cost_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "rent_mortgage_cost_indicator"
+# )
+
+# View final output
+print(rent_mortgage_cost_indicator)
+
+```
+
+### Plot the share of rent cost concern indicator for Glasgow
+Here we plot the percentage of households who consider rent cost to be among the two or three biggest financial concerns for their households over time. Currently we have data for 2022 and 2024 only. 
+
+```{r rent cost share glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black","#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7","#E69F00"   
+)
+
+# Set font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_rent_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"  
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Rent or Mortgage Cost %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+  aes(label = paste0(round(`Rent or Mortgage Cost %`, 2), "%")),
+  vjust = -1.2,
+  size = 4
+) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+  limits = c(0, 100),
+  breaks = seq(0, 100, by = 20),
+  labels = scales::percent_format(scale = 1, accuracy = 1)
+) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Rent/Mortgage Cost in 2-3 Top Financial Concerns",
+    x = "\nYear",
+    y = "% of Adults in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_rent_mortgage_cost_concern.jpg"),
+  plot = plot,
+  width = 8,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Create Energy Indicators
+Here we create energy indicators for each household in the GHS in Glasgow. 
+
+There is 1 energy indicator: 
+*    a. Energy cost (Percentage of HHs who consider gas and electricity costs among the 2-3 biggest financial concerns for their household)
+
+This is based on the following question of the GHS survey:
+* a --> Energy cost: "Here is a list of concerns people may have in the current economic climate. Which
+are the two or three biggest concerns for your household?"
+
+List of possible responses: 
+A) Threat of homelessness; 
+B) Threat of redundancy ;
+C) Reduction in working hours; 
+D) Lack of employment opportunities; 
+E) Lack of in-work progression; 
+F) Cost of gas and electricity; 
+G) Bereavement costs; 
+H) Loss of interest in savings account(s); 
+I) Drop in share values;
+J) Food cost; 
+K) Petrol costs; 
+L) Mortgage costs; 
+M) Value of property; 
+N) Rent cost;
+O) Child Care costs; 
+P) Cost of Council Tax; 
+Q) Cost of holidays; 
+R) Cost incurred during school holidays; 
+Don’t Know; 
+None of these; 
+Refused;
+
+The question code is different for each year and only asked in 2022 and 2024 surveys: 
+2019: Not asked
+2021: Not asked
+2022: Q32a1, Q32a2, Q32a3
+2023: Not asked
+2024: Q611_1, Q611_2, Q611_3 
+
+## Energy Cost
+
+### Prepare a dataframe to calculate share of energy cost concern for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who consider gas and electricity costs to be among the two or three biggest financial concerns for their households. We remove NAs for accurate totals. 
+
+```{r energy cost share glasgow prep, out.width = "80%"}
+
+# Set years that include the question
+ghs_years <- c("2022", "2024")
+
+# Set variables for each year
+energy_question_vars <- list(
+  "2022" = c("Q32a1", "Q32a2", "Q32a3"),
+  "2024" = c("Q611_1", "Q611_2", "Q611_3")
+)
+
+# Set label for energy cost
+energy_cost_label <- "F - Cost of gas and electricity"
+
+# Create an empty df
+energy_cost_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  question_vars <- energy_question_vars[[year]]
+
+  if (!is.null(dataset)) {
+    if (!all(question_vars %in% names(dataset))) {
+      warning(paste("Missing variable in year", year))
+      next
+    }
+
+    label_vars <- lapply(question_vars, function(var) as_factor(dataset[[var]]))
+
+    energy_concern <- do.call(mapply, c(
+      FUN = function(...) {
+        responses <- c(...)
+        valid_responses <- responses[!is.na(responses)]
+        if (length(valid_responses) == 0) {
+          return(NA)  
+        }
+        energy_cost_label %in% valid_responses
+      },
+      label_vars
+    ))
+
+    sub_df <- dataset %>%
+      select(WEIGHT) %>%
+      mutate(
+        Year = year,
+        energy_Cost_Concern = energy_concern,
+        Weight = WEIGHT
+      ) %>%
+      select(Year, energy_Cost_Concern, Weight)
+
+    energy_cost_df <- bind_rows(energy_cost_df, sub_df)
+  }
+}
+
+# Summary table
+energy_cost_summary_raw <- energy_cost_df %>%
+  filter(!is.na(energy_Cost_Concern)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    selected_energy_cost = sum(energy_Cost_Concern),
+    .groups = "drop"
+  )
+
+# Print table
+print(energy_cost_summary_raw)
+
+
+
+```
+
+### Calculate the share of energy cost concern indicator for Glasgow
+Here we calculate the percentage of households who consider gas and electricity costs to be among the two or three biggest financial concerns for their households. 
+We remove people who did not answer the question (NA answers).
+
+```{r energy cost share glasgow calc, out.width= "80"}
+
+# Remove NAs 
+energy_cost_clean <- energy_cost_df %>%
+  filter(!is.na(energy_Cost_Concern)) %>%
+  mutate(
+    energy_Cost_Concern = factor(energy_Cost_Concern, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design 
+energy_design <- svydesign(
+  ids = ~1,  
+  strata = ~Year,
+  weights = ~Weight,
+  data = energy_cost_clean
+)
+
+# Calculate percentages
+survey_energy_results <- svyby(
+  ~I(energy_Cost_Concern == TRUE),
+  ~Year,
+  energy_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format data
+survey_energy_clean <- survey_energy_results %>%
+  rename(
+    prop_selected_energy = `I(energy_Cost_Concern == TRUE)TRUE`,
+    se_selected_energy = `se.I(energy_Cost_Concern == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Energy Cost %` = round(prop_selected_energy * 100, 2)
+  ) %>%
+  select(
+    Year, `Energy Cost %`
+  )
+
+# Create table
+survey_energy_clean %>%
+  kable(
+    caption = "HHs with 'Energy Cost' among their 2-3 Top Financial Concerns",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd ENER2}
+
+# Set indicators metadata
+DMNCD <- "ENER"
+UNIT <- "Percentage"
+INDCD <- "ENER2"
+
+# Prepare indicator data 
+energy_cost_output <- survey_energy_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Energy Cost %`
+  )
+
+# Create rows for all years (2015-2024)
+energy_cost_output <- energy_cost_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+energy_cost_output <- energy_cost_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years
+energy_cost_output <- energy_cost_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Add metadata 
+energy_cost_indicator <- energy_cost_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "energy_cost_indicator"
+)
+
+# View final output
+print(energy_cost_indicator)
+
+```
+
+### Plot the share of energy cost concern indicator for Glasgow
+Here we plot the percentage of households who consider gas and electricity costs to be among the two or three biggest financial concerns for their households over time. Currently we have data for 2022 and 2024 only. 
+
+```{r energy cost share glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black","#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7","#E69F00"   
+)
+
+# Set font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_energy_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"  
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Energy Cost %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+  aes(label = paste0(round(`Energy Cost %`, 2), "%")),
+  vjust = -1.2,
+  size = 4
+) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+  limits = c(0, 100),
+  breaks = seq(0, 100, by = 20),
+  labels = scales::percent_format(scale = 1, accuracy = 1)
+) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Energy Cost among 2-3 Top Financial Concerns",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_energy_cost_concern.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Create Culture Indicators (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+Here we create culture indicators for each household in the GHS in Glasgow. 
+
+There is 1 culture indicator: 
+*    a. Sports Centres Satisfaction (Percentage of Glasgow residents satisfied with sports and leisure centres)
+
+This is based on the following question of the GHS survey:
+* a --> Sports Centres Satisfaction: "I am going to read out a number of different services that are provided in this area by the Council, or its partners. For each one, I’d like you to tell me how satisfied or dissatisfied you are with the quality of each in your local area"
+
+List of possible responses: 
+Very Satisfied (1)
+Fairly Satisfied (2)
+Neither satisfied nor dissatisfied (3)
+Fairly dissatisfied (4)
+Very dissatisfied (5)
+Don’t know/ Not applicable (6)
+
+The question code is different for each year: 
+2019: q17_j
+2021: q3leisurecentre
+2022: Q7_7_ans
+2023: Q7_10_ans
+2024: Q10_7_ans 
+
+For this indicator we use responses (1) & (2) for each year in each of the above codes. 
+
+## Sports Centres Satisfaction (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+
+### Prepare a dataframe to calculate sports centres satisfaction for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who are very or fairly satisfied with sports and leisure centres. We remove NAs for accurate totals. 
+We use only the main sample (mainbos == 1), excluding the booster sample which was constructed specifically for sub-group ethnicity analysis. 
+
+```{r sports centres sat glasgow prep, out.width = "80%"}
+
+# Years with the question
+ghs_years <- c("2019", "2021", "2022", "2023", "2024")
+
+# Variable names for each year
+sports_sat_vars <- list(
+  "2019" = "q17_j",
+  "2021" = "q3leisurecentre",
+  "2022" = "Q7_7_ans",
+  "2023" = "Q7_10_ans",
+  "2024" = "Q10_7_ans"
+)
+
+# Weight variables for each year
+weight_vars <- list(
+  "2019" = "Weights",
+  "2021" = "@weight0",
+  "2022" = "WEIGHT",
+  "2023" = "WEIGHT",
+  "2024" = "WEIGHT"
+)
+
+# Codes for very satisfied (1) and fairly satisfied (2)
+satisfaction_codes <- c(1, 2)
+
+# Create an empty df
+sports_sat_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  var_name <- sports_sat_vars[[year]]
+  weight_var <- weight_vars[[year]]
+  
+  if (!is.null(dataset)) {
+    if (!(var_name %in% names(dataset))) {
+      warning(paste("Missing variable", var_name, "in year", year))
+      next
+    }
+
+    if (!(weight_var %in% names(dataset))) {
+      warning(paste("Missing weight variable", weight_var, "in year", year))
+      next
+    }
+
+    if (year == "2019" && "mainbos" %in% names(dataset)) {
+      dataset <- dataset %>% filter(mainbos == 1)
+    }
+
+    sat_vector <- dataset[[var_name]]
+    sat_flag <- ifelse(sat_vector %in% satisfaction_codes, TRUE,
+                       ifelse(is.na(sat_vector), NA, FALSE))
+
+    sub_df <- data.frame(
+      Year = year,
+      Satisfied_Sports = sat_flag,
+      Weight = dataset[[weight_var]]
+    )
+
+    sports_sat_df <- bind_rows(sports_sat_df, sub_df)
+  }
+}
+
+# Create table
+sports_sat_summary_raw <- sports_sat_df %>%
+  filter(!is.na(Satisfied_Sports)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    satisfied_count = sum(Satisfied_Sports),
+    .groups = "drop"
+  )
+
+# Print table
+print(sports_sat_summary_raw)
+
+```
+
+### Calculate the sports centres satisfaction indicator for Glasgow (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+Here we calculate the percentage of households who are very or fairly satisfied with sports and leisure centres. 
+We remove people who did not answer the question (NA answers).
+
+```{r sports centres sat glasgow calc, out.width= "80"}
+
+# Remove NAs
+sports_sat_clean <- sports_sat_df %>%
+  filter(!is.na(Satisfied_Sports)) %>%
+  mutate(
+    Satisfied_Sports = factor(Satisfied_Sports, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design object
+sports_sat_design <- svydesign(
+  ids = ~1,
+  strata = ~Year,
+  weights = ~Weight,
+  data = sports_sat_clean
+)
+
+# Calculate percentages
+survey_sports_results <- svyby(
+  ~I(Satisfied_Sports == TRUE),
+  ~Year,
+  sports_sat_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format results
+survey_sports_clean <- survey_sports_results %>%
+  rename(
+    prop_satisfied = `I(Satisfied_Sports == TRUE)TRUE`,
+    se_satisfied = `se.I(Satisfied_Sports == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Sports Centre %` = round(prop_satisfied * 100, 2)
+  ) %>%
+  select(
+    Year, `Sports Centre %`
+  )
+
+# Create table
+survey_sports_clean %>%
+  kable(
+    caption = "HHs Very/Fairly Satisfied with Sports and Leisure Centres",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+**Notes: Imputed values not used in Digital Doughnut, but still produced**
+
+```{r produce csv dd CULT3}
+
+# Set indicators metadata
+#DMNCD <- "CULT"
+#UNIT <- "Percentage"
+#INDCD <- "CULT3"
+
+# Prepare indicator data 
+#sports_sat_output <- survey_sports_clean %>%
+#  transmute(
+#    YEAR = as.numeric(Year),
+#    VALUE = `Sports Centre %`
+#  )
+
+# Create rows for all years (2015-2024)
+#sports_sat_output <- sports_sat_output %>%
+#  tidyr::complete(
+#    YEAR = 2015:2024,
+#    fill = list(VALUE = NA)
+#  ) %>%
+#  arrange(YEAR)
+
+# Flag real/imputed values
+#sports_sat_output <- sports_sat_output %>%
+#  mutate(
+#    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+#  )
+
+# Impute missing years and constrain percentages
+#sports_sat_output <- sports_sat_output %>%
+#  mutate(
+#    VALUE = impute_trend(VALUE, YEAR),
+#    VALUE = pmin(pmax(VALUE, 0), 100)
+#  )
+
+# Add metadata (Glasgow only)
+#sports_sat_indicator <- sports_sat_output %>%
+#  mutate(
+#    DMNCD = DMNCD,
+#    INDCD = INDCD,
+#    UNIT = UNIT,
+#    LA = "Glasgow City"
+#  ) %>%
+#  select(
+#    DMNCD,
+#    INDCD,
+#    YEAR,
+#    VALUE,
+#    UNIT,
+#    LA,
+#    REAL_IMP
+#  )
+
+# Store output name
+#indicator_outputs <- c(
+#  indicator_outputs,
+#  "sports_sat_indicator"
+#)
+
+# View final output
+#print(sports_sat_indicator)
+
+```
+
+### Plot the sports centres satisfaction indicator for Glasgow (NOT USED IN DIGITAL DOUGHNUT, REPLACED WITH SHS DATA)
+Here we plot the percentage of households who who are very or fairly satisfied with sports and leisure centres. 
+
+```{r sports sat glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+# Font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_sports_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Sports Centre %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+    aes(label = paste0(round(`Sports Centre %`, 2), "%")),
+    vjust = -1.2,
+    size = 4
+  ) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20),
+    labels = scales::percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Satisfaction with Sports and Leisure Centres",
+    subtitle = "Percentage of Glasgow HHs satisfied (Very/Fairly)",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_sports_satisfaction.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Create Education Indicators (NOT USED IN DD, BUT STILL PRODUCED HERE)
+Here we create education indicators for each household in the GHS in Glasgow. 
+
+There is 1 education indicator: 
+*    a. Primary Schools Satisfaction (Percentage of Glasgow residents satisfied with primary schools)
+
+This is based on the following question of the GHS survey:
+* a --> Primary Schools Satisfaction: "I am going to read out a number of different services that are provided in this area by the Council, or its partners. For each one, I’d like you to tell me how satisfied or dissatisfied you are with the quality of each in your local area"
+
+List of possible responses: 
+Very Satisfied (1)
+Fairly Satisfied (2)
+Neither satisfied nor dissatisfied (3)
+Fairly dissatisfied (4)
+Very dissatisfied (5)
+Don’t know/ Not applicable (6)
+
+## Primary Schools Satisfaction (NOT USED IN DD, BUT STILL PRODUCED HERE)
+
+The question code is different for each year: 
+2019: q17_b
+2021: q3primary
+2022: Q7_2_ans
+2023: Q7_2_ans
+2024: Q10_2_ans 
+
+For this indicator we use responses (1) & (2) for each year in each of the above codes.
+
+### Prepare a dataframe to calculate primary schools satisfaction for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who are very or fairly satisfied with primary schools. We remove NAs for accurate totals. 
+We use only the main sample (mainbos == 1), excluding the booster sample which was constructed specifically for sub-group ethnicity analysis.
+
+```{r primary schools sat glasgow prep, out.width = "80%"}
+
+# Years with the question
+ghs_years <- c("2019", "2021", "2022", "2023", "2024")
+
+# Variable names for each year
+primary_sat_vars <- list(
+  "2019" = "q17_b",
+  "2021" = "q3primary",
+  "2022" = "Q7_2_ans",
+  "2023" = "Q7_2_ans",
+  "2024" = "Q10_2_ans"
+)
+
+# Weight variables for each year
+weight_vars <- list(
+  "2019" = "Weights",
+  "2021" = "@weight0",
+  "2022" = "WEIGHT",
+  "2023" = "WEIGHT",
+  "2024" = "WEIGHT"
+)
+
+# Codes for very satisfied (1) and fairly satisfied (2)
+satisfaction_codes <- c(1, 2)
+
+# Create an empty df
+primary_sat_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  var_name <- primary_sat_vars[[year]]
+  weight_var <- weight_vars[[year]]
+  
+  if (!is.null(dataset)) {
+    if (!(var_name %in% names(dataset))) {
+      warning(paste("Missing variable", var_name, "in year", year))
+      next
+    }
+
+    if (!(weight_var %in% names(dataset))) {
+      warning(paste("Missing weight variable", weight_var, "in year", year))
+      next
+    }
+
+    if (year == "2019" && "mainbos" %in% names(dataset)) {
+      dataset <- dataset %>% filter(mainbos == 1)
+    }
+
+    sat_vector <- dataset[[var_name]]
+    sat_flag <- ifelse(sat_vector %in% satisfaction_codes, TRUE,
+                       ifelse(is.na(sat_vector), NA, FALSE))
+
+    sub_df <- data.frame(
+      Year = year,
+      Satisfied_Primary_Schools = sat_flag,
+      Weight = dataset[[weight_var]]
+    )
+
+    primary_sat_df <- bind_rows(primary_sat_df, sub_df)
+  }
+}
+
+# Create table
+primary_sat_summary_raw <- primary_sat_df %>%
+  filter(!is.na(Satisfied_Primary_Schools)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    satisfied_count = sum(Satisfied_Primary_Schools),
+    .groups = "drop"
+  )
+
+# Print table
+print(primary_sat_summary_raw)
+
+```
+
+### Calculate the primary schools satisfaction indicator for Glasgow
+Here we calculate the percentage of households who are very or fairly satisfied with primary schools. 
+We remove people who did not answer the question (NA answers).
+
+```{r primary schools sat glasgow calc, out.width= "80"}
+
+# Remove NAs
+primary_sat_clean <- primary_sat_df %>%
+  filter(!is.na(Satisfied_Primary_Schools)) %>%
+  mutate(
+    Satisfied_Primary_Schools = factor(Satisfied_Primary_Schools, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design object
+primary_sat_design <- svydesign(
+  ids = ~1,
+  strata = ~Year,
+  weights = ~Weight,
+  data = primary_sat_clean
+)
+
+# Calculate percentages
+survey_primary_results <- svyby(
+  ~I(Satisfied_Primary_Schools == TRUE),
+  ~Year,
+  primary_sat_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format results
+survey_primary_clean <- survey_primary_results %>%
+  rename(
+    prop_satisfied = `I(Satisfied_Primary_Schools == TRUE)TRUE`,
+    se_satisfied = `se.I(Satisfied_Primary_Schools == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Primary Schools %` = round(prop_satisfied * 100, 2)
+  ) %>%
+  select(
+    Year, `Primary Schools %`
+  )
+
+# Create table
+survey_primary_clean %>%
+  kable(
+    caption = "HHs Very/Fairly Satisfied with Primary Schools",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (REPLACED, NOT IN DD)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd EDU2}
+
+# Set indicators metadata
+DMNCD <- "EDU"
+UNIT <- "Percentage"
+INDCD <- "EDU2"
+
+# Prepare indicator data 
+primary_sat_output <- survey_primary_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Primary Schools %`
+  )
+
+# Create rows for all years (2015-2024)
+primary_sat_output <- primary_sat_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+primary_sat_output <- primary_sat_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years and constrain percentages
+primary_sat_output <- primary_sat_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Add metadata 
+primary_sat_indicator <- primary_sat_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "primary_sat_indicator"
+# )
+
+# View final output
+print(primary_sat_indicator)
+
+```
+
+### Plot the primary schools satisfaction indicator for Glasgow
+Here we plot the percentage of households who are very or fairly satisfied with primary schools. 
+
+```{r primary schools sat glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+# Font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_primary_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Primary Schools %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+    aes(label = paste0(round(`Primary Schools %`, 2), "%")),
+    vjust = -1.2,
+    size = 4
+  ) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20),
+    labels = scales::percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Satisfaction with Primary Schools",
+    subtitle = "Percentage of Glasgow HHs satisfied (Very/Fairly)",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_primary_schools_satisfaction.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+## Secondary Schools Satisfaction (NOT USED IN DD, BUT STILL PRODUCED HERE)
+
+The question code is different for each year: 
+2019: q17_c
+2021: q3secondary
+2022: Q7_3_ans
+2023: Q7_3_ans
+2024: Q10_3_ans 
+
+For this indicator we use responses (1) & (2) for each year in each of the above codes.
+
+### Prepare a dataframe to calculate secondary schools satisfaction for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who are very or fairly satisfied with secondary schools. We remove NAs for accurate totals. 
+We use only the main sample (mainbos == 1), excluding the booster sample which was constructed specifically for sub-group ethnicity analysis.
+
+```{r secondary schools sat glasgow prep, out.width = "80%"}
+
+# Years with the question
+ghs_years <- c("2019", "2021", "2022", "2023", "2024")
+
+# Variable names for each year
+secondary_sat_vars <- list(
+  "2019" = "q17_c",
+  "2021" = "q3secondary",
+  "2022" = "Q7_3_ans",
+  "2023" = "Q7_3_ans",
+  "2024" = "Q10_3_ans"
+)
+
+# Weight variables for each year
+weight_vars <- list(
+  "2019" = "Weights",
+  "2021" = "@weight0",
+  "2022" = "WEIGHT",
+  "2023" = "WEIGHT",
+  "2024" = "WEIGHT"
+)
+
+# Codes for very satisfied (1) and fairly satisfied (2)
+satisfaction_codes <- c(1, 2)
+
+# Create an empty df
+secondary_sat_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  var_name <- secondary_sat_vars[[year]]
+  weight_var <- weight_vars[[year]]
+  
+  if (!is.null(dataset)) {
+    if (!(var_name %in% names(dataset))) {
+      warning(paste("Missing variable", var_name, "in year", year))
+      next
+    }
+
+    if (!(weight_var %in% names(dataset))) {
+      warning(paste("Missing weight variable", weight_var, "in year", year))
+      next
+    }
+
+    if (year == "2019" && "mainbos" %in% names(dataset)) {
+      dataset <- dataset %>% filter(mainbos == 1)
+    }
+
+    sat_vector <- dataset[[var_name]]
+    sat_flag <- ifelse(sat_vector %in% satisfaction_codes, TRUE,
+                       ifelse(is.na(sat_vector), NA, FALSE))
+
+    sub_df <- data.frame(
+      Year = year,
+      Satisfied_Secondary_Schools = sat_flag,
+      Weight = dataset[[weight_var]]
+    )
+
+    secondary_sat_df <- bind_rows(secondary_sat_df, sub_df)
+  }
+}
+
+# Create table
+secondary_sat_summary_raw <- secondary_sat_df %>%
+  filter(!is.na(Satisfied_Secondary_Schools)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    satisfied_count = sum(Satisfied_Secondary_Schools),
+    .groups = "drop"
+  )
+
+# Print table
+print(secondary_sat_summary_raw)
+
+```
+
+### Calculate the secondary schools satisfaction indicator for Glasgow
+Here we calculate the percentage of households who are very or fairly satisfied with secondary schools. 
+We remove people who did not answer the question (NA answers).
+
+```{r secondary schools sat glasgow calc, out.width= "80"}
+
+# Remove NAs
+secondary_sat_clean <- secondary_sat_df %>%
+  filter(!is.na(Satisfied_Secondary_Schools)) %>%
+  mutate(
+    Satisfied_Secondary_Schools = factor(Satisfied_Secondary_Schools, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design object
+secondary_sat_design <- svydesign(
+  ids = ~1,
+  strata = ~Year,
+  weights = ~Weight,
+  data = secondary_sat_clean
+)
+
+# Calculate percentages
+survey_secondary_results <- svyby(
+  ~I(Satisfied_Secondary_Schools == TRUE),
+  ~Year,
+  secondary_sat_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format results
+survey_secondary_clean <- survey_secondary_results %>%
+  rename(
+    prop_satisfied = `I(Satisfied_Secondary_Schools == TRUE)TRUE`,
+    se_satisfied = `se.I(Satisfied_Secondary_Schools == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Secondary Schools %` = round(prop_satisfied * 100, 2)
+  ) %>%
+  select(
+    Year, `Secondary Schools %`
+  )
+
+# Create table
+survey_secondary_clean %>%
+  kable(
+    caption = "HHs Very/Fairly Satisfied with Secondary Schools",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut (REPLACED, NOT IN DD)
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used.
+
+```{r produce csv dd EDU3}
+
+# Set indicators metadata
+DMNCD <- "EDU"
+UNIT <- "Percentage"
+INDCD <- "EDU3"
+
+# Prepare indicator data
+secondary_sat_output <- survey_secondary_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Secondary Schools %`
+  )
+
+# Create rows for all years (2015-2024)
+secondary_sat_output <- secondary_sat_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+secondary_sat_output <- secondary_sat_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years and constrain percentages
+secondary_sat_output <- secondary_sat_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Add metadata 
+secondary_sat_indicator <- secondary_sat_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+# indicator_outputs <- c(
+#   indicator_outputs,
+#   "secondary_sat_indicator"
+# )
+
+# View final output
+print(secondary_sat_indicator)
+
+```
+
+### Plot the secondary schools satisfaction indicator for Glasgow
+Here we plot the percentage of households who are very or fairly satisfied with secondary schools. 
+
+```{r secondary schools sat glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+# Font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_secondary_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Secondary Schools %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+    aes(label = paste0(round(`Secondary Schools %`, 2), "%")),
+    vjust = -1.2,
+    size = 4
+  ) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20),
+    labels = scales::percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Satisfaction with Secondary Schools",
+    subtitle = "Percentage of Glasgow HHs satisfied (Very/Fairly)",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_secondary_schools_satisfaction.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Create Community Indicators
+Here we create community indicators for each household in the GHS in Glasgow. 
+
+There is 1 community indicator: 
+*    a. Local Community Centres Satisfaction (Percentage of Glasgow residents satisfied with local community centres)
+
+This is based on the following question of the GHS survey:
+* a --> Local Community Centres Satisfaction: "I am going to read out a number of different services that are provided in this area by the Council, or its partners. For each one, I’d like you to tell me how satisfied or dissatisfied you are with the quality of each in your local area"
+
+List of possible responses: 
+Very Satisfied (1)
+Fairly Satisfied (2)
+Neither satisfied nor dissatisfied (3)
+Fairly dissatisfied (4)
+Very dissatisfied (5)
+Don’t know/ Not applicable (6)
+
+The question code is different for each year: 
+2019: q17_f
+2021: q3communitycentres
+2022: Q7_10_ans
+2023: Q7_6_ans
+2024: Q10_10_ans 
+
+For this indicator we use responses (1) & (2) for each year in each of the above codes. 
+
+## Local Community Centres Satisfaction
+
+### Prepare a dataframe to calculate local community centres satisfaction for Glasgow
+Here we prepare a dataframe to calculate the percentage of households who are very or fairly satisfied with local community centres. We remove NAs for accurate totals. 
+We use only the main sample (mainbos == 1), excluding the booster sample which was constructed specifically for sub-group ethnicity analysis. 
+
+```{r community centres sat glasgow prep, out.width = "80%"}
+
+# Years with the question
+ghs_years <- c("2019", "2021", "2022", "2023", "2024")
+
+# Variable names for each year
+community_sat_vars <- list(
+  "2019" = "q17_f",
+  "2021" = "q3communitycentres",
+  "2022" = "Q7_10_ans",
+  "2023" = "Q7_6_ans",
+  "2024" = "Q10_10_ans"
+)
+
+# Weight variables for each year
+weight_vars <- list(
+  "2019" = "Weights",
+  "2021" = "@weight0",
+  "2022" = "WEIGHT",
+  "2023" = "WEIGHT",
+  "2024" = "WEIGHT"
+)
+
+# Codes for very satisfied (1) and fairly satisfied (2)
+satisfaction_codes <- c(1, 2)
+
+# Create an empty df
+community_sat_df <- data.frame()
+
+# Loop through each year
+for (year in ghs_years) {
+  dataset <- ghs_data[[year]]
+  var_name <- community_sat_vars[[year]]
+  weight_var <- weight_vars[[year]]
+  
+  if (!is.null(dataset)) {
+    if (!(var_name %in% names(dataset))) {
+      warning(paste("Missing variable", var_name, "in year", year))
+      next
+    }
+
+    if (!(weight_var %in% names(dataset))) {
+      warning(paste("Missing weight variable", weight_var, "in year", year))
+      next
+    }
+
+    # Restrict to main sample for 2019
+    if (year == "2019" && "mainbos" %in% names(dataset)) {
+      dataset <- dataset %>% filter(mainbos == 1)
+    }
+
+    sat_vector <- dataset[[var_name]]
+    sat_flag <- ifelse(
+      sat_vector %in% satisfaction_codes, TRUE,
+      ifelse(is.na(sat_vector), NA, FALSE)
+    )
+
+    sub_df <- data.frame(
+      Year = year,
+      Satisfied_Community = sat_flag,
+      Weight = dataset[[weight_var]]
+    )
+
+    community_sat_df <- bind_rows(community_sat_df, sub_df)
+  }
+}
+
+# Create table
+community_sat_summary_raw <- community_sat_df %>%
+  filter(!is.na(Satisfied_Community)) %>%
+  group_by(Year) %>%
+  summarise(
+    total_responses = n(),
+    satisfied_count = sum(Satisfied_Community),
+    .groups = "drop"
+  )
+
+# Print table
+print(community_sat_summary_raw)
+
+```
+
+### Calculate the local community centres satisfaction indicator for Glasgow
+Here we calculate the percentage of households who are very or fairly satisfied with local community centres. 
+We remove people who did not answer the question (NA answers).
+
+```{r community centres sat glasgow calc, out.width= "80"}
+
+# Remove NAs
+community_sat_clean <- community_sat_df %>%
+  filter(!is.na(Satisfied_Community)) %>%
+  mutate(
+    Satisfied_Community = factor(Satisfied_Community, levels = c(FALSE, TRUE))
+  )
+
+# Create survey design object
+community_sat_design <- svydesign(
+  ids = ~1,
+  strata = ~Year,
+  weights = ~Weight,
+  data = community_sat_clean
+)
+
+# Calculate percentages
+survey_community_results <- svyby(
+  ~I(Satisfied_Community == TRUE),
+  ~Year,
+  community_sat_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Format results
+survey_community_clean <- survey_community_results %>%
+  rename(
+    prop_satisfied = `I(Satisfied_Community == TRUE)TRUE`,
+    se_satisfied = `se.I(Satisfied_Community == TRUE)TRUE`
+  ) %>%
+  mutate(
+    `Community Centre %` = round(prop_satisfied * 100, 2)
+  ) %>%
+  select(
+    Year, `Community Centre %`
+  )
+
+# Create table
+survey_community_clean %>%
+  kable(
+    caption = "HHs Very/Fairly Satisfied with Local Community Centres",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd COMM3}
+
+# Set indicators metadata
+DMNCD <- "COMM"
+UNIT <- "Percentage"
+INDCD <- "COMM3"
+
+# Prepare indicator data 
+community_sat_output <- survey_community_clean %>%
+  transmute(
+    YEAR = as.numeric(Year),
+    VALUE = `Community Centre %`
+  )
+
+# Create rows for all years (2015-2024)
+community_sat_output <- community_sat_output %>%
+  tidyr::complete(
+    YEAR = 2015:2024,
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(YEAR)
+
+# Flag real/imputed values
+community_sat_output <- community_sat_output %>%
+  mutate(
+    REAL_IMP = ifelse(!is.na(VALUE), "Real", "Imputed")
+  )
+
+# Impute missing years and constrain percentages
+community_sat_output <- community_sat_output %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Add metadata 
+community_sat_indicator <- community_sat_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "community_sat_indicator"
+)
+
+# View final output
+print(community_sat_indicator)
+
+```
+
+### Plot the local community centres satisfaction indicator for Glasgow
+Here we plot the percentage of households who who are very or fairly satisfied with local community centres. 
+
+```{r community centres sat glasgow plot}
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"
+)
+
+# Font size
+base_font_size <- 16
+
+# Prepare plot data
+plot_data <- survey_community_clean %>%
+  mutate(
+    Year = as.numeric(as.character(Year)),
+    LA = "Glasgow City"
+  )
+
+# Plot
+plot <- ggplot(plot_data, aes(x = Year, y = `Community Centre %`)) +
+  geom_line(aes(color = LA), size = 1.2) +
+  geom_point(aes(color = LA), size = 3) +
+  geom_text(
+    aes(label = paste0(round(`Community Centre %`, 2), "%")),
+    vjust = -1.2,
+    size = 4
+  ) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data$Year), max(plot_data$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 100),
+    breaks = seq(0, 100, by = 20),
+    labels = scales::percent_format(scale = 1, accuracy = 1)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Satisfaction with Local Community Centres",
+    subtitle = "Percentage of Glasgow HHs satisfied (Very/Fairly)",
+    x = "\nYear",
+    y = "% of HHs in Glasgow\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    legend.position = "none",
+    strip.text = element_text(face = "bold")
+  )
+
+# Print plot
+print(plot)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "ghs_community_centres_satisfaction.jpg"),
+  plot = plot,
+  width = 7,
+  height = 6,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all GHS indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "GHS_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "GHS_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```

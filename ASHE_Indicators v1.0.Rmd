@@ -1,0 +1,329 @@
+---
+title: "ASHE_Indicators"
+author: "Michail Georgiou"
+date: "2026-10-06"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from the Annual Survey of Hours and Earnings (ASHE).
+
+More details on the survey can be found here: https://www.gov.scot/publications/annual-survey-of-hours-and-earnings-2025/pages/data-and-methodology/. 
+
+Here we use the 2025 data that can be downloaded from here: https://view.officeapps.live.com/op/view.aspx?src=https%3A%2F%2Fwww.gov.scot%2Fbinaries%2Fcontent%2Fdocuments%2Fgovscot%2Fpublications%2Fstatistics%2F2025%2F10%2Fannual-survey-of-hours-and-earnings-2025%2Fdocuments%2Fannual-survey-of-hours-and-earnings-2025---supporting-tables%2Fannual-survey-of-hours-and-earnings-2025---supporting-tables%2Fgovscot%253Adocument%2FAnnual%252BSurvey%252Bof%252BHours%252Band%252BEarnings%252B2025%252B-%252BTables%252B-%252B29%252BJanuary%252B2026.xlsx&wdOrigin=BROWSELINK 
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+**Notes and limitations:**
+
+- 2025 data is provisional. This falls outside the current 2015-2024 Digital Doughnut period.
+- 2024 data have been revised and are marked as not directly comparable with previous years.
+- 2023 data are also not directly comparable with previous years, due to a change in methodology.
+- 2021 data is from the pandemic period and is marked as a known discontinuity.
+
+Indicators constructed here from the ASHE are:
+
+*  1. Income & Work:
+  
+  *  a. Percentage of employees (18+) earning Real Living Wage or more
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven, janitor,imputeTS, openxlsx)
+
+```
+
+# Income & Work Indicators
+## a. Percentage of employees (18+) earning Real Living Wage or more
+
+The latest (2025) data for this indicator can be found here: https://view.officeapps.live.com/op/view.aspx?src=https%3A%2F%2Fwww.gov.scot%2Fbinaries%2Fcontent%2Fdocuments%2Fgovscot%2Fpublications%2Fstatistics%2F2025%2F10%2Fannual-survey-of-hours-and-earnings-2025%2Fdocuments%2Fannual-survey-of-hours-and-earnings-2025---supporting-tables%2Fannual-survey-of-hours-and-earnings-2025---supporting-tables%2Fgovscot%253Adocument%2FAnnual%252BSurvey%252Bof%252BHours%252Band%252BEarnings%252B2025%252B-%252BTables%252B-%252B29%252BJanuary%252B2026.xlsx&wdOrigin=BROWSELINK. 
+
+We extract data from "Table 5.7.2: Employees [18+] earning the Real Living Wage or more by Local Authority, Scotland, 2012-2025". This covers a period from 2012 to 2025. Here we use numbers for Glasgow City.
+
+### Load data and produce table
+
+```{r load rlw data, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Set directory for "here" package
+here::i_am("ASHE_Indicators v1.0.rmd")
+
+# Load the proportion [%] of employees earning the Real Living Wage or more
+rlw_proportions <- read_excel(
+  here("Data", "ASHE","Annual+Survey+of+Hours+and+Earnings+2025+-+Tables+-+29+January+2026.xlsx"),
+  sheet = "Table_5_7_2",
+  range = "A41:Q74",
+  na    = c("[d]", "[x]", "[c]", "")
+) %>%
+  select(-`Annual Change`, -Notes) |>
+  rename_with(~ str_remove(.x, "\\s*\\[.*\\]$"), -`Local Authority`)
+
+# Keep data for Glasgow only
+rlw_proportions_glasgow <- rlw_proportions %>%
+  filter(`Local Authority` == "Glasgow City")
+
+# Reshape Glasgow data to long format
+rlw_perc <- rlw_proportions_glasgow %>%
+  tidyr::pivot_longer(
+    cols = -`Local Authority`,
+    names_to = "Year",
+    values_to = "RLW_Perc"
+  )
+
+# Produce table for Glasgow City
+rlw_perc %>%
+  select(Year, RLW_Perc) %>%
+  kable(
+    caption = "Percentage of Employees (18+) Earning the Real Living Wage or More (Glasgow City)",
+    digits = 1,
+    col.names = c("Year", "Employees Earning the Real Living Wage or More (%)"),
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd INCWK4}
+
+# Create function to impute missing years (not used here, but for consistency)
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata 
+DMNCD <- "INCWK"
+UNIT <- "Percentage"
+INDCD <- "INCWK4"
+
+# Prepare data
+rlw_perc_output <- rlw_perc %>%
+  mutate(
+    YEAR = Year,
+    VALUE = RLW_Perc
+    ) %>%
+  select(YEAR, VALUE) %>%
+  mutate(
+    LA = "Glasgow City"
+    ) %>%
+  filter(YEAR %in% as.character(2015:2024))
+
+# Flag real years (years with a non-missing value in the source data)
+real_years <- rlw_perc_output %>%
+  filter(!is.na(VALUE)) %>%
+  pull(YEAR)
+
+# Add missing years and interpolate/extrapolate
+rlw_perc_output <- rlw_perc_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+rlw_perc_output <- rlw_perc_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+    )
+
+# Add metadata
+rlw_perc_output <- rlw_perc_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "rlw_perc_output"
+  )
+
+# View final output
+print(rlw_perc_output)
+
+```
+
+### Plot percentage of employees (18+) earning Real Living Wage or more indicator
+Here we produce a plot of the percentage of employees (18+) earning Real Living Wage or more in Glasgow. 
+
+```{r plot rlw Glasgow, fig.width = 20, fig.height = 16, out.width = "100%"}
+
+# Base font size and colour
+base_font_size <- 26
+line_color <- "#009E73"
+
+# Prepare data
+plot_data <- rlw_perc %>%
+  filter(as.numeric(Year) >= 2015 & as.numeric(Year) <= 2024)
+
+# Plot
+plot_rlw_line <- ggplot(plot_data, aes(x = Year, y = RLW_Perc, group = 1)) +
+  geom_line(color = line_color, linewidth = 1.5) +
+  geom_point(color = line_color, size = 5) +
+  geom_text(aes(label = paste0(round(RLW_Perc, 1), "%")),
+            vjust = -1.2, size = 8) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(50, 100)
+  ) +
+  labs(
+    title = "Percentage of Employees (18+) Earning the Real Living Wage or More (Glasgow City)",
+    x = "\nYear",
+    y = "% Earning the Real Living Wage or More\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20)
+  )
+
+# Show plot
+print(plot_rlw_line)
+
+# Save plot
+ggsave(
+  "Outputs/rlw_perc_glasgow_line.jpg",
+  plot_rlw_line,
+  width = 20, height = 12, units = "in", dpi = 300
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all ASHE indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "ASHE_Indicators_Glasgow.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "ASHE_Indicators_Glasgow_Real_Only.xlsx"
+    ),
+  overwrite = TRUE
+  )
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+

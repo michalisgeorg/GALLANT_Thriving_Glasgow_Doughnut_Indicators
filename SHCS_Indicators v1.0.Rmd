@@ -1,0 +1,1277 @@
+---
+title: "SHCS_Indicators"
+author: "Michail Georgiou"
+date: "2025-08-14"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from the Scottish House Condition Survey.
+
+A description of the Scottish Household Survey (SHS) can be found here: https://www.gov.scot/collections/scottish-house-condition-survey/
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here with the SHCS are: 
+*  1. Energy - Fuel poverty status:
+  
+  *  a. Percentage of households that spend more than 10% of their income on household fuel to maintain a satisfactory heating regime. 
+  
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly,imputeTS, openxlsx)
+
+```
+
+# SHCS Data Loading
+Here we load the SHCS data. Datasets have been downloaded from the UKDS and include data from 2012 to 2022. All downloaded files have been manually unzipped and stored in folders with standardised names based on the year of each dataset. Datasets from 2012 to 2019 are downloaed from UKDS in one .zip file (folder 2012-2019). Datasets for 2021 and 2022 are downloaded separately and stored in separate folders (2021, 2022). The SCHS did not take place in 2020 due to COVID-19. 
+
+The data dictionaries for the 2012-2019 files are under the main folder (2012-2019) at "mrdoc/ukda_data_dictionaries" in  .rtf files. The data dictionary for the other files (2021, 2022) are located under a similar path the relevant main folder (e.g., 2021) at "mrdoc/ukda_data_dictionaries". 
+
+```{r SHCS data load}
+
+# Set main directory for here package
+here::i_am("SHCS_Indicators v1.0.Rmd")
+
+# Set years for available data
+years <- c(2012:2019)
+
+# Initiate list to store the data
+shcs_data <- list()
+
+# Create function and load data
+for (year in years) {
+  
+  if (year <= 2019) {
+    base_folder <- here("Data", "Scottish House Condition Survey", "2012-2019", "UKDA-8974-stata", "stata", "stata13")
+    file_name   <- paste0("shcs", year, "_dataset.dta")
+  }
+  
+  file_path <- file.path(base_folder, file_name)
+  
+  if (file.exists(file_path)) {
+    shcs_data[[as.character(year)]] <- withCallingHandlers(
+      read.dta13(file_path, generate.factors = TRUE, nonint.factors = TRUE),
+      warning = function(w) {
+        if (grepl("Duplicated factor levels", conditionMessage(w))) {
+          invokeRestart("muffleWarning")
+        } else {
+          invokeRestart("continue")
+        }
+      }
+    )
+    message("Finished loading year ", year)
+  } else {
+    warning("File not found: ", file_path)
+  }
+}
+
+```
+
+## Create family groups for comparisons (Glasgow vs others)
+Here we create family groups for comparisons between Glasgow and roughly similar councils. This is based on the following benchamarking guidance: 
+https://www.improvementservice.org.uk/benchmarking/how-do-we-compare-councils
+
+For Children, Social Work and Housing indicators councils are grouped by the type of population they serve, e.g. level of deprivation and affluence.
+
+CSH Family Group for Glasgow: 
+Eilean Siar
+Dundee City
+East Ayrshire
+North Ayrshire
+North Lanarkshire
+Inverclyde
+West Dunbartonshire
+Glasgow City
+Scotland (added for comparison with the whole country)
+
+For Environmental, Culture & Leisure, Economic Development, Corporate, Property and Tackling Climate Change indicators councils are grouped by the type of area they serve, e.g. rural, semi-rural and urban.
+
+Env. Family Group for Glasgow: 
+North Lanarkshire
+Falkirk
+East Dunbartonshire
+Aberdeen City
+Edinburgh, City of
+West Dunbartonshire
+Dundee City
+Glasgow City
+Scotland (added for comparison with the whole country)
+
+```{r family groups}
+
+# Create group for children, social work and housing indicators
+csh_group <- c("Eilean Siar", "Dundee City", "East Ayrshire", "North Ayrshire", "North Lanarkshire", "Inverclyde", "West Dunbartonshire", "Glasgow City", "Scotland")
+
+# Create group for environmental, etc. indicators
+env_group <- c("North Lanarkshire", "Falkirk", "East Dunbartonshire", "Aberdeen City", "Edinburgh City", "West Dunbartonshire", "Dundee City", "Glasgow City", "Scotland")
+
+```
+
+# Create an indicator for energy - fuel poverty
+Here we create a fuel poverty indicator for households in the SHCS in Glasgow. This is based on the following criterion/question of the survey: 
+FP3mis9010_rrrstidis - 90% Minimum Income Standard (MIS) & 10% threshold for costs-inc ratio - with Remote Rural, Remote Small Town and Island (RRRSTI) uplift and disability adjustment. 
+
+The SHCS Survey for 2012 to 2019 has the following 5 weight variables:
+  * 1. tsWghtP: This is a two-stage person-level weight, adjusts for the survey’s sampling design at the person level
+  * 2. tsWghtP_n: As tsWghtP, but normalised
+  * 3. laWghtP: This is a local authority person-level weight, adjusts the survey results so they represent the population of each local authority area. 
+  * 4. fpWghtAHC: This is a fuel poverty household after housing costs weight, useful when analysing variables related to fuel poverty.
+  * 5. lafpWghtAHC: This is a local authority fuel poverty after housing costs weight, useful for fuel poverty analysis at the local authority level. 
+
+Data 2020 onwards are not appropriate for LA-level analysis due to changes in the methodology of the survey. As mentioned in the methodology "The results should not be compared with those for previous or future years to undertake analysis of local authorities."
+  
+```{r energy fuel poverty, out.width = "80%"}
+
+# Set years 
+years <- 2012:2019
+
+# Create empty df
+fuel_pov_df <- data.frame(
+  LA = character(0),
+  UNIQIDNEW = integer(0),
+  FP3 = numeric(0),
+  year = character(0),
+  weight = numeric(0),
+  stringsAsFactors = FALSE
+)
+
+# Loop through each year
+for (year in years) {
+  dataset <- shcs_data[[as.character(year)]]
+  if (is.null(dataset)) next
+
+  la_var <- "la"
+  fp_var <- "FP3mis9010_rrrstidis"
+  weight_var <- "lafpWghtAHC"
+
+  required_columns <- c(la_var, "UNIQIDNEW", fp_var, "year", weight_var)
+  if (!all(required_columns %in% names(dataset))) {
+    message("Missing columns for year ", year, ": ", 
+            paste(setdiff(required_columns, names(dataset)), collapse = ", "))
+    next
+  }
+
+  selected_columns <- dataset[, required_columns]
+  colnames(selected_columns) <- c("LA", "UNIQIDNEW", "FP3", "year", "weight")
+
+  selected_columns$FP3[selected_columns$FP3 == 9] <- NA
+
+  fuel_pov_df <- rbind(fuel_pov_df, selected_columns)
+  message("Processed year ", year)
+}
+
+# Clean data and keep data for Glasgow only
+fuel_pov_df <- fuel_pov_df %>%
+  mutate(
+    Data_year = str_extract(year, "\\d+"),
+    FuelPoor = FP3
+  ) %>%
+  filter(LA == "Glasgow City") %>%
+  select(-FP3)
+
+# Count the number of entries and NAs for each year
+yearly_summary <- fuel_pov_df %>%
+  group_by(Data_year) %>%
+  summarise(
+    total_entries = n(),
+    na_count = sum(is.na(FuelPoor)),
+    .groups = "drop"
+  )
+
+print(yearly_summary)
+
+
+```
+
+## Calculate the energy - fuel poverty indicator for Glasgow
+Here we calculate the percentage of households in the SHCS in fuel poverty in Glasgow 
+
+```{r calc energy fuel poverty, out.width = "80%"}
+
+# Remove NAs 
+fuel_pov_clean <- fuel_pov_df %>%
+  filter(FuelPoor != "Missing") %>%
+  mutate(FuelPoor = factor(FuelPoor, levels = c("Not Fuel Poor", "Fuel Poor")))
+
+# Stratified survey design
+fuel_pov_design <- svydesign(
+  ids = ~1,  
+  strata = ~LA,
+  weights = ~weight,
+  data = fuel_pov_clean
+)
+
+# Calculate unweighted percentages
+fuel_pov_unweighted <- fuel_pov_clean %>%
+  group_by(Data_year) %>%
+  summarise(
+    total_households = n(),
+    fuel_poor_count = sum(FuelPoor == "Fuel Poor"),
+    percentage_fuel_poor = round(fuel_poor_count / total_households * 100, 2),
+    .groups = "drop"
+  ) %>%
+  select(Data_year, percentage_fuel_poor)
+
+# Create table
+fuel_pov_unweighted %>%
+  kable(
+    caption = "Percentage of Fuel Poor Households (Glasgow City) - Unweighted %",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(full_width = FALSE, bootstrap_options = c("striped", "hover", "condensed", "responsive"))
+
+```
+
+## Prepare a dataframe to energy - fuel poverty for all areas
+Here we create a separate dataframe only with the necessary columns to calculate the fuel poverty indicator for all areas. 
+We remove households that don't have an LA (66 entries) and fix names. Includes weights.
+
+```{r energy fuel poverty all, out.width = "80%"}
+
+# Set years
+years <- 2012:2019
+
+# Create empty df
+fuel_pov_df_all <- data.frame(
+  LA = character(0),
+  UNIQIDNEW = integer(0),
+  FuelPoor = character(0),
+  Data_year = integer(0),
+  weight = numeric(0),
+  stringsAsFactors = FALSE
+)
+
+# Loop through each year
+for (year in years) {
+  dataset <- shcs_data[[as.character(year)]]
+  if (is.null(dataset)) next
+  
+  la_var <- "la"
+  fp_var <- "FP3mis9010_rrrstidis"
+  weight_var <- "lafpWghtAHC"
+  
+  required_columns <- c(la_var, "UNIQIDNEW", fp_var, "year", weight_var)
+  missing_columns <- setdiff(required_columns, colnames(dataset))
+  
+  if (length(missing_columns) > 0) {
+    message("Missing columns for year ", year, ": ", paste(missing_columns, collapse = ", "))
+    next
+  }
+  
+  selected <- dataset[, required_columns]
+  colnames(selected) <- c("LA", "UNIQIDNEW", "FuelPoor", "Data_year", "weight")
+  
+  selected$FuelPoor[selected$FuelPoor == 9] <- NA
+  
+  fuel_pov_df_all <- rbind(fuel_pov_df_all, selected)
+}
+
+# Remove NAs
+fuel_pov_df_all <- fuel_pov_df_all %>%
+  filter(!is.na(FuelPoor)) %>%
+  mutate(FuelPoor = factor(FuelPoor, levels = c("Not Fuel Poor", "Fuel Poor")),
+         Data_year = str_extract(Data_year, "\\d+"))
+
+# Create survey design (weights kept for later)
+fuel_pov_design <- svydesign(
+  ids = ~1,
+  strata = ~LA,
+  weights = ~weight,
+  data = fuel_pov_df_all
+)
+
+# Count the number of valid responses per year
+yearly_summary <- fuel_pov_df_all %>%
+  group_by(Data_year, LA) %>%
+  summarise(
+    total_entries = n(),
+    .groups = "drop"
+  )
+
+# Print
+print(yearly_summary)
+
+
+```
+
+## Calculate the energy-fuel poverty indicator for all areas
+Here we calculate the percentage of households in the SHCS in each Scottish LA (32 total) in fuel poverty. 
+
+For 2023, we import data manually from https://www.gov.scot/publications/scottish-house-condition-survey-local-authority-tables-2022-2024/documents/. We use Table 21 figures for "all dwellings". 
+
+```{r calc energy fuel poverty all, out.width = "80%"}
+
+# Remove NAs and recode FuelPoor (done but just in case)
+fuel_pov_clean <- fuel_pov_df_all %>%
+  filter(FuelPoor %in% c("Fuel Poor", "Not Fuel Poor")) %>%
+  mutate(FuelPoor = factor(FuelPoor, levels = c("Not Fuel Poor", "Fuel Poor")))
+
+
+# Survey design object (weights kept)
+fuel_pov_design <- svydesign(
+  ids = ~1,  
+  strata = ~LA,
+  weights = ~weight,
+  data = fuel_pov_clean
+)
+
+# Calculate percentages by year and LA
+fuel_pov_results <- svyby(
+  ~I(FuelPoor == "Fuel Poor"),
+  ~Data_year + LA,
+  fuel_pov_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Rename columns 
+fuel_pov_results_clean <- fuel_pov_results %>%
+  rename(
+    prop_not_fuel_poor = `I(FuelPoor == "Fuel Poor")FALSE`,
+    prop_fuel_poor = `I(FuelPoor == "Fuel Poor")TRUE`,
+    se_not_fuel_poor = `se.I(FuelPoor == "Fuel Poor")FALSE`,
+    se_fuel_poor = `se.I(FuelPoor == "Fuel Poor")TRUE`
+  )
+
+# Prepare table with percentages
+fuel_pov_percentage_all <- fuel_pov_results_clean %>%
+  mutate(
+    percentage_fuel_poor = round(prop_fuel_poor * 100, 2)
+  ) %>%
+  select(LA, Data_year, percentage_fuel_poor)
+
+# Calculate for whole of Scotland
+scotland_summary <- svyby(
+  ~I(FuelPoor == "Fuel Poor"),
+  ~Data_year,
+  fuel_pov_design,
+  svymean,
+  na.rm = TRUE
+)
+
+# Prepare Scotland data
+scotland_summary_clean <- scotland_summary %>%
+  rename(
+    prop_not_fuel_poor = `I(FuelPoor == "Fuel Poor")FALSE`,
+    prop_fuel_poor = `I(FuelPoor == "Fuel Poor")TRUE`,
+    se_not_fuel_poor = `se.I(FuelPoor == "Fuel Poor")FALSE`,
+    se_fuel_poor = `se.I(FuelPoor == "Fuel Poor")TRUE`
+  ) %>%
+  mutate(
+    LA = "Scotland",
+    percentage_fuel_poor = round(prop_fuel_poor * 100, 2)
+  ) %>%
+  select(LA, Data_year, percentage_fuel_poor)
+
+# Combine LA and Scotland data
+fuel_pov_percentage_all <- bind_rows(fuel_pov_percentage_all, scotland_summary_clean)
+
+# Add 2023 estimates (LA Tables 2024, Table 21, All dwellings)
+## Note: Table 21 is a pooled 2022-2024 estimate, labelled here with its midpoint (2023).
+
+# Path to published LA tables (adjust to where the file is stored in your project)
+la_tables_path <- here("Data", "Scottish House Condition Survey", "2024" , "LA_Tables_2024.ods")
+
+# Table 21 has 3 title/note rows above the header row
+table21_raw <- read_ods(la_tables_path, sheet = "Table_21", skip = 3)
+
+# Create a df with 2023 data
+fuel_pov_2023 <- table21_raw %>%
+  select(1:2) %>%                                    # Local Authority, All dwellings
+  setNames(c("LA", "raw_value")) %>%
+  filter(!is.na(LA)) %>%
+  mutate(
+    LA = str_squish(LA),                             # fixes "Shetland  Islands"
+    LA = str_replace_all(LA, "&", "and"),            # match SHCS naming
+    raw_value = as.character(raw_value),
+    value = suppressWarnings(as.numeric(str_remove(raw_value, "%"))),
+    # Most cells are text like "33%"; some (e.g. Aberdeen City) are proportions like 0.33
+    percentage_fuel_poor = round(if_else(str_detect(raw_value, "%"), value, value * 100), 2),
+    Data_year = "2023"
+  ) %>%
+  filter(!is.na(percentage_fuel_poor)) %>%
+  select(LA, Data_year, percentage_fuel_poor)
+
+# Add to the main df
+fuel_pov_percentage_all <- bind_rows(fuel_pov_percentage_all, fuel_pov_2023)
+
+# Pivot table to wide format
+fuel_pov_percentage_wide <- fuel_pov_percentage_all %>%
+  pivot_wider(names_from = Data_year, values_from = percentage_fuel_poor)
+
+# Display table
+datatable(
+  fuel_pov_percentage_wide, 
+  options = list(
+    pageLength = 10, 
+    autoWidth = FALSE, 
+    scrollX = TRUE,  
+    columnDefs = list(list(className = 'dt-center', targets = "_all"))
+  )
+)
+
+```
+
+## Plot the energy - fuel poverty indicator comparisons
+Here we plot the energy - fuel poverty indicator for Glasgow to compare with other councils and the whole of Scotland. The fuel poverty indicator most logically falls under the Children, Social Work, and Housing (CSH) indicators family group.
+
+```{r plot fuel poverty ind all, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Set base font and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"  
+)
+
+# Prepare plot data
+plot_data_fp <- fuel_pov_percentage_all %>%
+  filter(LA %in% csh_group) %>%
+  mutate(
+    Data_year = as.numeric(as.character(Data_year)),
+    LA = factor(LA, levels = c("Glasgow City", "Scotland", setdiff(csh_group, c("Glasgow City", "Scotland"))))
+  )
+
+# Static facetted plot
+plot_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = percentage_fuel_poor)) +
+  geom_line(aes(color = LA), size = 1.5) +
+  geom_point(aes(color = LA), size = 3) +
+  facet_wrap(~ LA, ncol = 3) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(scale = 1, accuracy = 1),
+    limits = c(0, NA)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Households in Fuel Poverty by Council",
+    subtitle = "Glasgow vs CSH Family Group Councils",
+    x = "\nYear",
+    y = "% Fuel Poor\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    plot.subtitle = element_text(size = 24),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    strip.text = element_text(size = 22, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.spacing = unit(2, "lines"),
+    legend.position = "none"
+  )
+
+print(plot_fp)
+
+# Save figure
+ggsave(here("Outputs", "households_in_fuel_poverty.jpg"), 
+       plot_fp, width = 20, height = 16, units = "in", dpi = 300)
+
+# Interactive plot
+p_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = percentage_fuel_poor, color = LA, group = LA)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = scales::label_number(accuracy = 1)
+  ) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1, accuracy = 1)) +
+  scale_color_manual(values = cbPalette) +  
+  labs(
+    title = "Fuel Poverty: Glasgow vs CSH Family Group",
+    x = "Year",
+    y = "% Fuel Poor"
+  ) +
+  theme_minimal(base_size = 14)
+
+interactive_plot_fp <- ggplotly(p_fp)
+
+# Hide all except Glasgow City and Scotland
+interactive_plot_fp$x$data <- lapply(interactive_plot_fp$x$data, function(trace) {
+  if (trace$name %in% c("Glasgow City", "Scotland")) {
+    trace$visible <- TRUE
+  } else {
+    trace$visible <- "legendonly"
+  }
+  trace
+})
+
+# Fix year labels
+interactive_plot_fp <- interactive_plot_fp %>%
+  layout(
+    xaxis = list(
+      tickmode = "array",
+      tickvals = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+      ticktext = as.character(seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1))
+    )
+  )
+
+interactive_plot_fp
+
+
+```
+
+## Estimate Fuel Poverty indicator for next years
+Here, we use the data we have up to 2019 to estimate the energy - fuel poverty indicators for all years up to 2024. 
+We do this by calculating the average difference between each council and Scotland as a whole and then project the indicator for future years. We use a simple linear model for projections. 
+
+```{r energy fuel poverty projection}
+
+# Create function to round percentages to 2 decimals
+round2 <- function(x) round(x, 2)
+
+# Convert Data_year to numeric
+fuel_pov_percentage_all <- fuel_pov_percentage_all %>%
+  mutate(Data_year = as.numeric(Data_year))
+
+# Years used to fit the model / average gaps (pre-2020 SHCS methodology only)
+fit_years <- 2012:2019
+
+# Calculate average difference from Scotland for each council
+## Prepare df
+fuel_pov_long <- fuel_pov_percentage_all %>%
+  filter(LA != "Scotland", Data_year %in% fit_years) %>%
+  left_join(
+    fuel_pov_percentage_all %>% 
+      filter(LA == "Scotland", Data_year %in% fit_years) %>% 
+      select(Data_year, scotland_pct = percentage_fuel_poor),
+    by = "Data_year"
+  ) %>%
+  mutate(diff_from_scotland = percentage_fuel_poor - scotland_pct)
+
+## Calculate average differences
+avg_diff_by_LA <- fuel_pov_long %>%
+  group_by(LA) %>%
+  summarise(avg_diff = mean(diff_from_scotland, na.rm = TRUE), .groups = "drop")
+
+# Fit Scotland linear model and project
+## Keep Scotland data only (all years, used for the historical series)
+scotland_data <- fuel_pov_percentage_all %>%
+  filter(LA == "Scotland")
+
+## Fit lm model on 2012-2019 Scotland data only
+scotland_model <- lm(percentage_fuel_poor ~ Data_year,
+                     data = scotland_data %>% filter(Data_year %in% fit_years))
+
+## Set years to project (2023 is observed from LA Tables, so it is excluded)
+future_years <- c(2020:2022, 2024)
+
+## Create Scotland projection
+scotland_proj <- data.frame(
+  Data_year = future_years,
+  LA = "Scotland",
+  projected_fuel_poor = round2(predict(scotland_model, newdata = data.frame(Data_year = future_years)))
+)
+
+# Project councils based on average difference to Scotland
+future_proj <- expand.grid(
+  LA = avg_diff_by_LA$LA,
+  Data_year = future_years
+) %>%
+  left_join(avg_diff_by_LA, by = "LA") %>%
+  left_join(scotland_proj %>% select(Data_year, scotland_pct = projected_fuel_poor), by = "Data_year") %>%
+  mutate(projected_fuel_poor = round2(scotland_pct + avg_diff)) %>%
+  select(LA, Data_year, projected_fuel_poor)
+
+# Historical data (includes 2023 observed values from LA Tables)
+## Councils
+historical_council <- fuel_pov_percentage_all %>%
+  filter(LA != "Scotland") %>%
+  select(LA, Data_year, projected_fuel_poor = percentage_fuel_poor) %>%
+  mutate(projected_fuel_poor = round2(projected_fuel_poor))
+
+## Scotland
+scotland_historical <- scotland_data %>%
+  select(LA, Data_year, projected_fuel_poor = percentage_fuel_poor) %>%
+  mutate(projected_fuel_poor = round2(projected_fuel_poor))
+
+# Combine data
+projected_combined <- bind_rows(
+  historical_council,
+  future_proj,
+  scotland_historical,
+  scotland_proj
+)
+
+# Create table (columns sorted 2012 ... 2024)
+datatable(
+  projected_combined %>%
+    arrange(Data_year) %>%
+    pivot_wider(names_from = Data_year, values_from = projected_fuel_poor),
+  options = list(
+    pageLength = 10,
+    autoWidth = FALSE,
+    scrollX = TRUE,
+    columnDefs = list(list(className = 'dt-center', targets = "_all"))
+  )
+)
+
+
+```
+
+## Plot the energy - fuel poverty indicator comparisons (inc projections to 2024)
+Here we plot the energy - fuel poverty indicator for Glasgow to compare with other councils and the whole of Scotland. The fuel poverty indicator most logically falls under the Children, Social Work, and Housing (CSH) indicators family group. This includes projections up to 2024. 
+
+```{r plot fuel poverty ind all projected, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Set base font and colour palette
+base_font_size <- 25
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"  
+)
+
+# Prepare plot data including projections
+plot_data_fp <- projected_combined %>%
+  filter(LA %in% csh_group) %>%
+  mutate(
+    Data_year = as.numeric(as.character(Data_year)),
+    LA = factor(LA, levels = c("Glasgow City", "Scotland", setdiff(csh_group, c("Glasgow City", "Scotland"))))
+  )
+
+# Static plot
+plot_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = projected_fuel_poor, color = LA)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  facet_wrap(~ LA, ncol = 3) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(scale = 1, accuracy = 1),
+    limits = c(0, NA)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Households in Fuel Poverty by Council (/w Projections)",
+    subtitle = "Glasgow vs CSH Family Group Councils",
+    x = "\nYear",
+    y = "% Fuel Poor\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    plot.subtitle = element_text(size = 24),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    strip.text = element_text(size = 22, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.spacing = unit(2, "lines"),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_fp)
+
+# Save figure
+ggsave(
+  here("Outputs", "households_in_fuel_poverty_projected.jpg"), 
+  plot_fp, width = 20, height = 16, units = "in", dpi = 300
+)
+
+# Start interactive plot
+p_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = projected_fuel_poor, color = LA, group = LA)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = scales::label_number(accuracy = 1)
+  ) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1, accuracy = 1)) +
+  scale_color_manual(values = cbPalette) +  
+  labs(
+    title = "Fuel Poverty: Glasgow vs CSH Family Group (/w projections)",
+    x = "Year",
+    y = "% Fuel Poor"
+  ) +
+  theme_minimal(base_size = 14)
+
+# Convert ggplot to plotly
+interactive_plot_fp <- ggplotly(p_fp)
+
+# Hide all except Glasgow and Scotland
+interactive_plot_fp <- interactive_plot_fp %>%
+  layout(
+    xaxis = list(
+      tickmode = "array",
+      tickvals = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+      ticktext = as.character(seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1)),
+      tickangle = -45
+    ),
+    legend = list(title = list(text = "Council"))
+  )
+
+# Set visibility
+for (i in seq_along(interactive_plot_fp$x$data)) {
+  name <- interactive_plot_fp$x$data[[i]]$name
+  if (!(name %in% c("Glasgow City", "Scotland"))) {
+    interactive_plot_fp$x$data[[i]]$visible <- "legendonly"
+  }
+}
+
+# Interactive plot
+interactive_plot_fp
+
+```
+
+# Load, clean and plot average annual energy costs
+Here we load, clean and plot data on average annual electricity and gas bills for "Southern Scotland". 
+
+Data on average annual energy costs can be downloaded from: https://www.gov.uk/government/statistical-data-sets/annual-domestic-energy-price-statistics
+
+Electricity data --> Table 2.2.3. Measure for electricity cost is average annual "Unit cost (Pence per kWh)".
+
+Gas data --> Table 2.3.3.  Measure for gas cost is average annual "Unit cost (Pence per kWh)".
+
+```{r load plot energy costs, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Load electricity data
+electricity_file <- here("Data", "Energy Costs", "Average Domestic Electricity Bills by Region (2024).xlsx")
+electricity_data <- read_excel(
+  electricity_file,
+  sheet = "2.2.3 (Historic Consumption)",
+  skip = 16 
+) %>%
+  rename_all(~gsub("\\n|\\[.*?\\]", "", .)) %>% 
+  rename_all(~trimws(.))
+
+# Clean electricity data
+electricity_data <- electricity_data %>%
+  select(Year, `PES area` , `Bill range`, `Overall: Unit cost (Pence per kWh)`) %>%
+  filter(`Bill range` == "Average") %>%
+  filter(`PES area` == "South Scotland" | `PES area` == "Southern Scotland") %>%
+  filter(Year >=2012) %>%
+  select(-`Bill range`, -`PES area`) %>% 
+  rename(Elec_Unit_Cost = `Overall: Unit cost (Pence per kWh)`)
+
+# Show electricity data
+head(electricity_data)
+
+# Load gas data
+gas_file <- here("Data", "Energy Costs", "Average Domestic Gas Bills by Region (2024).xlsx")
+gas_data <- read_excel(
+  gas_file,
+  sheet = "2.3.3 (Historic consumption)",
+  skip = 15
+) %>%
+  rename_all(~gsub("\\n|\\[.*?\\]", "", .)) %>% 
+  rename_all(~trimws(.))
+
+# Clean gas data
+gas_data <- gas_data %>%
+  select(Year, `LDZ area` , `Bill range`, `Overall: Unit cost (Pence per kWh)`) %>%
+  filter(`Bill range` == "Average") %>%
+  filter(`LDZ area` == "South Scotland" | `LDZ area` == "Southern Scotland") %>%
+  filter(Year >=2012) %>%
+  select(-`Bill range`, -`LDZ area`) %>% 
+  rename(Gas_Unit_Cost = `Overall: Unit cost (Pence per kWh)`)
+
+# Show gas data
+head(gas_data)
+
+# Merge data
+energy_cost_data <- electricity_data %>%
+  left_join(gas_data, by = "Year")
+
+# Make table long format 
+energy_long <- energy_cost_data %>%
+  pivot_longer(cols = c(Elec_Unit_Cost, Gas_Unit_Cost), 
+               names_to = "Type", values_to = "Unit_Cost") %>%
+  mutate(Unit_Cost = round(Unit_Cost, 2))
+
+# Set base font and colour palette
+base_font_size <- 25
+cbPalette <- c("#009E73", "#0072B2")
+
+# Create plot
+plot_energy <- ggplot(energy_long, aes(x = Year, y = Unit_Cost, color = Type)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  geom_text_repel(aes(label = Unit_Cost),
+                  nudge_y = 1.5,          
+                  size = 5,
+                  segment.color = NA) +   
+  scale_x_continuous(
+    breaks = seq(min(energy_long$Year), max(energy_long$Year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    limits = c(0, 50),
+    labels = scales::number_format(accuracy = 0.01)
+  ) +
+  scale_color_manual(values = cbPalette, labels = c("Electricity", "Gas")) +
+  labs(
+    title = "Unit Costs of Electricity and Gas (Pence per kWh)",
+    subtitle = "2012–2024",
+    x = "\nYear",
+    y = "Unit Cost (p/kWh)\n",
+    color = "Energy Type"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    plot.subtitle = element_text(size = 24),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.spacing = unit(2, "lines"),
+    legend.position = "top"
+  )
+
+# Show plot
+print(plot_energy)
+
+# Save figure
+ggsave(here("Outputs", "electricity_gas_unit_costs.jpg"), 
+       plot_energy, width = 16, height = 10, units = "in", dpi = 300)
+
+
+
+```
+
+# Estimate Fuel Poverty indicator for next years (with energy costs)
+Here, we use the data we have up to 2019 to estimate the energy - fuel poverty indicators for the next years up to 2024. 
+We do this by calculating the average difference between each council and Scotland as a whole and then project the indicator for future years. We use a simple linear model for projections, but here we also take into account energy costs (electricity and gas).
+
+We use "South/Southern Scotland" electricity & gas costs for all councils for simplicity. 
+
+```{r energy fuel poverty projection with energy costs}
+
+# Convert Data_year to numeric
+fuel_pov_percentage_all <- fuel_pov_percentage_all %>%
+  mutate(Data_year = as.numeric(Data_year))
+
+# Years used to fit the model / average gaps (pre-2020 SHCS methodology only)
+fit_years <- 2012:2019
+
+# Combine energy costs with fuel poverty data
+fuel_pov_with_costs <- fuel_pov_percentage_all %>%
+  left_join(
+    energy_cost_data %>% select(Year, Elec_Unit_Cost, Gas_Unit_Cost),
+    by = c("Data_year" = "Year")
+  )
+
+# Calculate average difference from Scotland for each council
+## Prepare df (2012-2019 only)
+fuel_pov_long <- fuel_pov_with_costs %>%
+  filter(LA != "Scotland", Data_year %in% fit_years) %>%
+  left_join(
+    fuel_pov_with_costs %>% 
+      filter(LA == "Scotland", Data_year %in% fit_years) %>% 
+      select(Data_year, scotland_pct = percentage_fuel_poor),
+    by = "Data_year"
+  ) %>%
+  mutate(diff_from_scotland = percentage_fuel_poor - scotland_pct)
+
+## Calculate average differences
+avg_diff_by_LA <- fuel_pov_long %>%
+  group_by(LA) %>%
+  summarise(avg_diff = mean(diff_from_scotland, na.rm = TRUE), .groups = "drop")
+
+# Scotland data (all years, used for the historical series)
+scotland_data <- fuel_pov_with_costs %>%
+  filter(LA == "Scotland")
+
+# Fit model including energy costs (2012-2019 Scotland data only)
+scotland_model <- lm(percentage_fuel_poor ~ Data_year + Elec_Unit_Cost + Gas_Unit_Cost, 
+                     data = scotland_data %>% filter(Data_year %in% fit_years))
+
+# Years to project (2023 is observed from LA Tables, so it is excluded)
+future_years <- c(2020:2022, 2024)
+future_costs <- energy_cost_data %>%
+  filter(Year %in% future_years) %>%
+  select(Year, Elec_Unit_Cost, Gas_Unit_Cost)
+
+# Scotland projection with energy costs
+scotland_proj <- future_costs %>%
+  mutate(
+    LA = "Scotland",
+    projected_fuel_poor = round2(predict(scotland_model, newdata = data.frame(
+      Data_year = Year,
+      Elec_Unit_Cost = Elec_Unit_Cost,
+      Gas_Unit_Cost = Gas_Unit_Cost
+    )))
+  ) %>%
+  rename(Data_year = Year) %>%
+  select(LA, Data_year, projected_fuel_poor)
+
+# Project councils based on average difference to Scotland
+future_proj <- expand.grid(
+  LA = avg_diff_by_LA$LA,
+  Data_year = future_years
+) %>%
+  left_join(avg_diff_by_LA, by = "LA") %>%
+  left_join(scotland_proj %>% select(Data_year, scotland_pct = projected_fuel_poor), by = "Data_year") %>%
+  mutate(projected_fuel_poor = round2(scotland_pct + avg_diff)) %>%
+  select(LA, Data_year, projected_fuel_poor)
+
+# Historical data (includes 2023 observed values from LA Tables)
+## Councils
+historical_council <- fuel_pov_with_costs %>%
+  filter(LA != "Scotland") %>%
+  select(LA, Data_year, projected_fuel_poor = percentage_fuel_poor) %>%
+  mutate(projected_fuel_poor = round2(projected_fuel_poor))
+
+## Scotland
+scotland_historical <- scotland_data %>%
+  select(LA, Data_year, projected_fuel_poor = percentage_fuel_poor) %>%
+  mutate(projected_fuel_poor = round2(projected_fuel_poor))
+
+# Combine all data
+projected_combined <- bind_rows(
+  historical_council,
+  future_proj,
+  scotland_historical,
+  scotland_proj
+)
+
+# Create table (columns sorted 2012 ... 2024)
+datatable(
+  projected_combined %>%
+    arrange(Data_year) %>%
+    pivot_wider(names_from = Data_year, values_from = projected_fuel_poor),
+  options = list(
+    pageLength = 10,
+    autoWidth = FALSE,
+    scrollX = TRUE,
+    columnDefs = list(list(className = 'dt-center', targets = "_all"))
+  )
+)
+
+```
+
+## Plot the energy - fuel poverty indicator comparisons (inc projections to 2024 & energy costs)
+Here we plot the energy - fuel poverty indicator for Glasgow to compare with other councils and the whole of Scotland. The fuel poverty indicator most logically falls under the Children, Social Work, and Housing (CSH) indicators family group. This includes projections up to 2024. Here we also take into account energy costs.
+
+```{r plot fuel poverty ind all projected with energy costs, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Set base font and colour palette
+base_font_size <- 25
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"  
+)
+
+# Prepare plot data including projections
+plot_data_fp <- projected_combined %>%
+  filter(LA %in% csh_group) %>%
+  mutate(
+    Data_year = as.numeric(as.character(Data_year)),
+    LA = factor(LA, levels = c("Glasgow City", "Scotland", setdiff(csh_group, c("Glasgow City", "Scotland"))))
+  )
+
+# Static plot
+plot_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = projected_fuel_poor, color = LA)) +
+  geom_line(size = 1.5) +
+  geom_point(size = 3) +
+  facet_wrap(~ LA, ncol = 3) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = function(x) format(x, nsmall = 0)
+  ) +
+  scale_y_continuous(
+    labels = scales::percent_format(scale = 1, accuracy = 1),
+    limits = c(0, NA)
+  ) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Households in Fuel Poverty by Council (/w Projections)",
+    subtitle = "Glasgow vs CSH Family Group Councils; Includes Energy Costs",
+    x = "\nYear",
+    y = "% Fuel Poor\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    plot.subtitle = element_text(size = 24),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    strip.text = element_text(size = 22, face = "bold"),
+    axis.text.x = element_text(angle = 45, hjust = 1),
+    panel.spacing = unit(2, "lines"),
+    legend.position = "none"
+  )
+
+# Show plot
+print(plot_fp)
+
+# Save figure
+ggsave(
+  here("Outputs", "households_in_fuel_poverty_projected_w_energy.jpg"), 
+  plot_fp, width = 20, height = 16, units = "in", dpi = 300
+)
+
+# Start interactive plot
+p_fp <- ggplot(plot_data_fp, aes(x = Data_year, y = projected_fuel_poor, color = LA, group = LA)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+    labels = scales::label_number(accuracy = 1)
+  ) +
+  scale_y_continuous(labels = scales::percent_format(scale = 1, accuracy = 1)) +
+  scale_color_manual(values = cbPalette) +  
+  labs(
+    title = "Fuel Poverty: Glasgow vs CSH Family Group (/w projections)",
+    subtitle = "Includes Electricity & Gas Costs",
+    x = "Year",
+    y = "% Fuel Poor"
+  ) +
+  theme_minimal(base_size = 14)
+
+# Convert ggplot to plotly
+interactive_plot_fp <- ggplotly(p_fp)
+
+# Hide all except Glasgow and Scotland
+interactive_plot_fp <- interactive_plot_fp %>%
+  layout(
+    xaxis = list(
+      tickmode = "array",
+      tickvals = seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1),
+      ticktext = as.character(seq(min(plot_data_fp$Data_year), max(plot_data_fp$Data_year), by = 1)),
+      tickangle = -45
+    ),
+    legend = list(title = list(text = "Council"))
+  )
+
+# Set visibility
+for (i in seq_along(interactive_plot_fp$x$data)) {
+  name <- interactive_plot_fp$x$data[[i]]$name
+  if (!(name %in% c("Glasgow City", "Scotland"))) {
+    interactive_plot_fp$x$data[[i]]$visible <- "legendonly"
+  }
+}
+
+# Interactive plot
+interactive_plot_fp
+
+```
+
+## Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd ENER1}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "ENER"
+UNIT <- "Percentage"
+INDCD <- "ENER1"
+
+# Prepare data
+fuel_poverty_cost_output <- projected_combined %>%
+  mutate(
+    YEAR = as.character(Data_year),
+    VALUE = as.numeric(projected_fuel_poor),
+    LA = as.character(LA)
+    ) %>%
+  select(
+    LA,
+    YEAR,
+    VALUE
+    )
+
+# Set coverage to 2015-2024
+fuel_poverty_cost_output <- fuel_poverty_cost_output %>%
+  filter(
+    as.numeric(YEAR) >= 2015,
+    as.numeric(YEAR) <= 2024
+    )
+
+# Years with observed data (SHCS 2012-2019 and LA Tables 2022-2024 midpoint, 2023)
+real_years <- c(2012:2019, 2023)
+
+# Add metadata and flag real/imputed years
+fuel_poverty_cost_output <- fuel_poverty_cost_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      as.numeric(YEAR) %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    ) %>%
+  arrange(
+    LA,
+    as.numeric(YEAR)
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "fuel_poverty_cost_output"
+  )
+
+# View final output
+print(fuel_poverty_cost_output)
+
+```
+
+# Combine all outputs in one file
+Here we combine all SHCS indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+all_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save all indicators for all LAs (with imputed values)
+write.xlsx(
+  all_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SHCS_Indicators_All_LAs.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save all indicators for all LAs (real values only)
+write.xlsx(
+  all_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SHCS_Indicators_All_LAs_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Create Glasgow-only dataset
+glasgow_indicators_output <- all_indicators_output %>%
+  filter(
+    LA == "Glasgow City"
+  )
+
+# Save Glasgow indicators only (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SHCS_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators only (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "SHCS_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final outputs all LAs (with imputed values)
+print(all_indicators_output)
+
+# View final outputs all LAs (real values only)
+print(all_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+# View final outputs Glasgow only (with imputed values)
+print(glasgow_indicators_output)
+
+# View final outputs Glasgow only (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```

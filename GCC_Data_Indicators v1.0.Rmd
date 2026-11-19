@@ -1,0 +1,363 @@
+---
+title: "GCC_Data_Indicators"
+author: "Michail Georgiou"
+date: "2025-02-09"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to construct various indicators for Glasgow from Glasgow City Council (GCC) publicly available data.
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here from GCC data are:
+
+*  1. Political Voice:
+  
+  *  a. Voting turnout for the local authority elections
+  
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork, GGally,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, haven,imputeTS, openxlsx)
+
+```
+
+# Political Voice Indicators
+## a. Voting turnout LA elections
+
+GCC Data for this indicator can be found here: https://onlineservices.glasgow.gov.uk/forms/election/ResultsForLocal.aspx
+
+This website shows the voting turnout (Percentage Poll) and Total Electorate for each Glasgow Ward for each local election from 2007. 
+
+For this indicator we use data for the 2007, 2012, 2017, 2022 local elections.
+
+We use this data to calculate a voter turnout percentage for the whole of Glasgow for each local election year. 
+
+We extract data manually (Perentage Poll and Total Electorate numbers) in an .xlsx file named "Glasgow_Election_turnout_2007-2022". We then proceed to calculate the indicator. 
+
+### Data Collection & Cleaning
+Here we load, inspect and clean the data for each Glasgow Ward for each local election year. 
+
+NB: GCC data for the 2007 election does not contain data for the North East ward (NA)
+
+```{r GCC local election data loading, fig.width = 16, fig.height = 14, out.width= "90%"}
+
+# Set directory for "here" package
+here::i_am("GCC_Data_Indicators v1.0.rmd")
+
+# Read in the election data
+elect_data <- read_excel(here("Data","Glasgow City Council","Election Turnout","Glasgow_Election_turnout_2007-2022.xlsx"))
+
+# Fix numbers
+elect_data <- elect_data %>%
+  mutate(`Turnout Percentage` = round(as.numeric(`Turnout Percentage`), 2))
+
+# Format data
+elect_data_formatted <- elect_data %>%
+  mutate(
+    Electorate = comma(as.numeric(Electorate)) 
+  )
+
+# Print the table
+datatable(
+  elect_data_formatted,
+  caption = "Local Election Turnout (%) by Ward (Glasgow, 2007-2022)",
+  options = list(
+    pageLength = 10,       
+    autoWidth = FALSE,     
+    scrollX = TRUE,        
+    columnDefs = list(list(className = 'dt-center', targets = "_all")) 
+  ),
+  rownames = FALSE
+)
+
+```
+
+### Calculate & Plot local election turnout for Glasgow
+Here we calculate and plot the local election turnout percentage from 2007 to 2022 for the whole of Glasgow. 
+
+To calculate the turnout for the whole of Glasgow, we first use turnout and electorate data for each ward to calculate the number of votes in each ward each election year. We then calculate a weighted average turnout across all wards.
+
+NB: 2007 numbers do not include the North East ward as we don't have data for it from GCC. 
+
+```{r calc n plot local elect turnout glasgow, fig.width = 16, fig.height = 14, out.width= "90%"}
+
+# Calculate turnout for whole of Glasgow
+glasgow_turnout <- elect_data %>%
+  mutate(Electorate = as.numeric(gsub(",", "", Electorate))) %>%
+  group_by(`Election Year`) %>%
+  summarise(
+    Total_Electorate = sum(Electorate, na.rm = TRUE),
+    Total_Votes_Cast = round(sum(Electorate * (`Turnout Percentage` / 100), na.rm = TRUE),0),
+    Turnout = round(Total_Votes_Cast / Total_Electorate * 100, 1)
+  )
+
+# Format table
+glasgow_turnout_formatted <- glasgow_turnout %>%
+  mutate(
+    Total_Electorate = comma(Total_Electorate),
+    Total_Votes_Cast = comma(round(Total_Votes_Cast)),
+    Turnout = round(Turnout, 1)
+  )
+
+# Produce table
+datatable(
+  glasgow_turnout_formatted,
+  caption = "Overall Voter Turnout in Glasgow by Election Year (2007-2022)",
+  options = list(
+    pageLength = 10,
+    autoWidth = FALSE,
+    scrollX = TRUE,
+    columnDefs = list(
+      list(className = 'dt-center', targets = "_all")
+    )
+  ),
+  rownames = FALSE
+)
+
+# Set colour palette 
+cbPalette <- c(
+  "#8B4513", "black", "#009E73", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#E69F00"   
+)
+
+# Set font size
+base_font_size <- 16
+
+# Create plot
+plot_turnout <- ggplot(glasgow_turnout, aes(x = factor(`Election Year`), y = Turnout, group = 1)) +
+  geom_path(size = 1.5, color = cbPalette[1]) +   
+  geom_point(size = 3, color = cbPalette[1]) +
+  geom_text_repel(
+    aes(label = paste0(round(Turnout, 1), "%")),
+    size = 8,
+    show.legend = FALSE,
+    nudge_y = 3.4,
+    direction = "y",
+    segment.color = NA,
+    min.segment.length = 0
+  ) +
+  scale_y_continuous(
+    labels = function(x) paste0(round(x, 1), "%"),
+    limits = c(0, 100)
+  ) +
+  labs(
+    title = "Overall Voter Turnout in Glasgow (2007-2022)",
+    x = "\nElection Year",
+    y = "% of Electorate\n"
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(size = 30, face = "bold"),
+    axis.title = element_text(size = 24),
+    axis.text = element_text(size = 20),
+    legend.position = "none"
+  )
+
+# Print plot
+print(plot_turnout)
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "glasgow_voter_turnout.jpg"),
+  plot = plot_turnout,
+  width = 15,
+  height = 11,
+  units = "in",
+  dpi = 300
+)
+
+```
+
+### Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+```{r produce csv dd POLV1}
+
+# Create function to impute missing years
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "POLV"
+UNIT <- "Percentage"
+INDCD <- "POLV1"
+
+# Create turnout table
+turnout_output <- glasgow_turnout %>%
+  transmute(
+    YEAR = as.character(`Election Year`),
+    VALUE = Turnout,
+    LA = "Glasgow City"
+  )
+
+# Add missing years and interpolate/extrapolate
+turnout_output <- turnout_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+  ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+  ) %>%
+  ungroup()
+
+# Constrain percentages between 0,100
+turnout_output <- turnout_output %>%
+  mutate(
+    VALUE = pmin(pmax(VALUE, 0), 100)
+  )
+
+# Flag real years
+real_years <- glasgow_turnout %>%
+  pull(`Election Year`) %>%
+  as.character()
+
+# Add metadata
+turnout_output <- turnout_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+    )
+  ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+  )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "turnout_output"
+  )
+
+# View final output
+print(turnout_output)
+
+```
+
+# Combine all outputs in one file
+Here we combine all GCC indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+**Notes: We produce separate files for real/real+imputed values**
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  intersect(ls(envir = .GlobalEnv)) %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow indicators (with imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "GCC_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow indicators (real values only)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "GCC_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```

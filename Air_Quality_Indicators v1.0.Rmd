@@ -1,0 +1,775 @@
+---
+title: "Air_Quality_Indicators"
+author: "Michail Georgiou"
+date: "2025-08-14"
+output:
+  html_document:
+    code_folding: hide
+  pdf_document: default
+---
+
+This script is to construct air quality indicators for Glasgow.
+
+For indicator "1." we use the "openair" R package. Documentation can be found here https://openair-project.github.io/book/ .
+
+The package gives access to UK-wide Automatic Urban and Rural Network (AURN) data. However, we there's only 7 Glasgow sites which are all located around the city centre. The "openair" package also provides access to Air Quality Scotland Data (SAQN): https://www.scottishairquality.scot/ . We use this data for the air quality indicators here. This dataset has the following stations: 
+
+  * "Glasgow Abercromby Street"
+  * "Glasgow Anderston"
+  * "Glasgow Battlefield Road"
+  * "Glasgow Broomhill"   
+  * "Glasgow Burgher St." 
+  * "Glasgow Byres Road"
+  * "Glasgow Centre"
+  * "Glasgow City Chambers"
+  * "Glasgow Dumbarton Road"  
+  * "Glasgow Great Western Road"
+  * "Glasgow High Street"
+  * "Glasgow Hope St"
+  * "Glasgow Kerbside"
+  * "Glasgow Nithsdale Road"
+  * "Glasgow Townhead" 
+
+The end goal for the indicators is to assess the position of Glasgow within the Doughnut Economics framework, inform the Thriving Glasgow portrait and assess sustainability progress. 
+
+Indicators constructed here are: 
+*  1. Air Quality- Concentration of pollutants:
+  
+  *  a. Levels of annual concentration of PM2.5 (NOT USED IN DOUGHNUT BUT STILL PRODUCED), PM10, and NO2 in Glasgow’s air. (OK)
+  
+*  2. Air Quality- Residents' exposure to air pollutants:
+  
+  *  a. Population-weighted annual mean PM2.5 concentration in Glasgow's air. (OK)
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(feather, data.table, Rcpp, plm, lmtest, here, rlang, tidyverse,lubridate, sf, psych, patchwork,lme4,knitr,kableExtra,webshot2,ggrepel,viridis, lmerTest, rprojroot, reshape2, performance,RColorBrewer, scales, writexl, arrow, readxl, readODS, gridExtra, fixest, readstata13, DT, survey, plotly, openair,imputeTS, openxlsx)
+
+```
+
+# Load Local Authority Boundaries
+Here we load the local authority boundaries for Scotland shapefile, which has been downloaded from: https://data.spatialhub.scot/dataset/local_authority_boundaries-is 
+
+```{r load la boundaries}
+
+# Set main directory for here package
+here::i_am("Air_Quality_Indicators v1.0.Rmd")
+
+# Load LA Boundaries shp file
+la_bound_scot <- st_read(here("Data", "Geography", "LA Boundaries Scotland", "pub_las.shp"))
+
+# Keep only Glasgow boundaries
+glasgow_boundary <- la_bound_scot %>%
+  filter(grepl("Glasgow", local_auth, ignore.case = TRUE)) %>%
+  select(-code)
+
+```
+# Concentration of pollutants Indicator
+
+## Load Scotland Air Quality Data (SAQN)
+Here we load the SAQN data using the "openair" package. We then restrict data to stations that fall within the Glasgow LA only. 
+
+```{r load SAQN data}
+
+# Load list of all stations in SAQN data 
+SAQN_meta <- importMeta(source = "SAQN")
+
+# Convert stations to sf object
+stations_sf <- st_as_sf(
+  SAQN_meta,
+  coords = c("longitude", "latitude"),
+  crs = 4326
+)
+
+# Make coordinate systems comparable
+stations_sf <- st_transform(stations_sf, st_crs(glasgow_boundary))
+
+# Keep stations in Glasgow LA only
+glasgow_stations <- st_join(stations_sf, glasgow_boundary, join = st_within) %>%
+  filter(!is.na(local_auth))
+
+# Store site codes
+glasgow_site_codes <- glasgow_stations$code
+
+```
+
+## Import hourly data on "pm2.5", "pm10", "no2")
+Here we load data on pm2.5, pm10, no2) for each air quality station from 2012 to 2024 using the "openair" package. 
+
+```{r import pollutants data, message=FALSE, warning=FALSE}
+
+# Import pm2.5 data
+pm25_data <- importSAQN(
+  site = glasgow_site_codes,
+  pollutant = "pm2.5",
+  year = 2012:2024
+)
+
+# Import pm10 data
+pm10_data <- importSAQN(site = glasgow_site_codes, pollutant = "pm10", year = 2012:2024)
+
+# Import no2 data
+no2_data  <- importSAQN(site = glasgow_site_codes, pollutant = "no2",  year = 2012:2024)
+
+```
+
+## Calculate annual averages
+Here we calculate annual averages for each pollutant from 2012 to 2024 across Glasgow.  
+
+```{r calc annual avg pollutants}
+
+# Calculate annual average pm2.5
+annual_pm25 <- timeAverage(pm25_data, avg.time = "year")
+
+# Calculate annual average pm10
+annual_pm10 <- timeAverage(pm10_data, avg.time = "year")
+
+# Calculate annual average no2
+annual_no2  <- timeAverage(no2_data,  avg.time = "year")
+
+# Bring all in one df
+glasgow_annual <- bind_rows(
+  annual_pm25 %>% select(date, pm2.5) %>% mutate(pollutant = "pm2.5") %>% rename(value = pm2.5),
+  annual_pm10 %>% select(date, pm10) %>% mutate(pollutant = "pm10") %>% rename(value = pm10),
+  annual_no2  %>% select(date, no2)  %>% mutate(pollutant = "no2")  %>% rename(value = no2)
+) %>%
+  group_by(date, pollutant) 
+
+# Fix dates format and round values to 2 decimals
+glasgow_annual <- glasgow_annual %>%
+  mutate(year = factor(format(date, "%Y"))) %>%
+  mutate(value = round(value,2))
+
+# Remove date column
+glasgow_annual <- glasgow_annual %>% 
+  ungroup() %>%
+  select(-date)
+
+# Pivot table
+glasgow_annual_wide <- glasgow_annual %>%
+  tidyr::pivot_wider(names_from = pollutant, values_from = value)
+
+# Create table
+glasgow_annual_wide %>%
+  kable(
+    caption = "Annual Mean Concentrations of PM2.5, PM10, and NO2 in Glasgow",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+```
+
+## Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years in the middle of the series, we use simple linear interpolation. For missing years at the start and end of the series, we carry the earliest or latest real value back or forward. Only years between 2015 and 2024 are used in the Digital Doughnut.
+
+**Note: PM2.5 indicator (CLAIR1A) commented out since it's covered by the population-weighted indicator for PM2.5.** 
+
+```{r produce csv dd CLAIRABC}
+
+# Create function to impute missing years (not used here, but for consistency)
+# - Only values within 2015-2024 are used/imputed; rows outside the window are
+#   left untouched so they can't influence interpolation or carry-forward/back
+# - Missing values in the middle of the series: simple linear interpolation
+# - Missing values at the start/end of the series: carry the earliest/latest
+#   real value back/forward
+impute_trend <- function(x, year = NULL, start_year = 2015, end_year = 2024) {
+
+  # Rows inside the window (all rows if no year supplied)
+  if (is.null(year)) {
+    in_window <- rep(TRUE, length(x))
+  } else {
+    yr <- suppressWarnings(as.numeric(as.character(year)))
+    in_window <- !is.na(yr) & yr >= start_year & yr <= end_year
+  }
+
+  # Impute within the window only (data must be sorted by year)
+  v <- x[in_window]
+  real <- which(!is.na(v))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    v[is.na(v)] <- v[real]
+  } else {
+    first_real <- min(real)
+    last_real  <- max(real)
+
+    if (first_real < last_real) {
+      v[first_real:last_real] <- imputeTS::na_interpolation(
+        v[first_real:last_real],
+        option = "linear"
+      )
+    }
+    if (first_real > 1) {
+      v[1:(first_real - 1)] <- v[first_real]
+    }
+    if (last_real < length(v)) {
+      v[(last_real + 1):length(v)] <- v[last_real]
+    }
+  }
+
+  x[in_window] <- v
+  return(x)
+}
+
+# Create object to store final output names
+indicator_outputs <- c()
+
+# Set indicators metadata
+DMNCD <- "CLAIR"
+UNIT <- "µg/m3"
+
+# Set years of interest
+target_years <- as.character(2015:2024)
+
+# PM2.5 indicator (CLAIRA)
+
+## Set indicator code
+INDCD <- "CLAIR1A"
+
+# Prepare data and impute any missing years (no missing years atm)
+pm25_output <- glasgow_annual_wide %>%
+  select(
+    year,
+    pm2.5
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = pm2.5
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR)
+    ) %>%
+  tidyr::complete(
+    YEAR = target_years,
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+    )
+
+# Flag real/imputed values
+real_years <- glasgow_annual_wide %>%
+  filter(!is.na(pm2.5)) %>%
+  pull(year) %>%
+  as.character()
+
+# Produce final table
+pm25_output <- pm25_output %>%
+  mutate(
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output table name
+#indicator_outputs <- c(
+#  indicator_outputs,
+#  "pm25_output"
+#  )
+
+# PM10 indicator (CLAIRB)
+
+# Set indicator name
+INDCD <- "CLAIR1B"
+
+# Prepare data and impute any missing years (no missing years atm)
+pm10_output <- glasgow_annual_wide %>%
+  select(
+    year,
+    pm10
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = pm10
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR)
+    ) %>%
+  tidyr::complete(
+    YEAR = target_years,
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+    )
+
+# Flag real/imputed values
+real_years <- glasgow_annual_wide %>%
+  filter(!is.na(pm10)) %>%
+  pull(year) %>%
+  as.character()
+
+# Produce final output table
+pm10_output <- pm10_output %>%
+  mutate(
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "pm10_output"
+  )
+
+# NO2 indicator (CLAIRC)
+
+# Set indicator code
+INDCD <- "CLAIR1C"
+
+# Prepare data and impute any missing years (no missing years atm)
+no2_output <- glasgow_annual_wide %>%
+  select(
+    year,
+    no2
+    ) %>%
+  rename(
+    YEAR = year,
+    VALUE = no2
+    ) %>%
+  mutate(
+    YEAR = as.character(YEAR)
+    ) %>%
+  tidyr::complete(
+    YEAR = target_years,
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR),
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    LA = "Glasgow City"
+    )
+
+# Flag real/imputed values
+real_years <- glasgow_annual_wide %>%
+  filter(!is.na(no2)) %>%
+  pull(year) %>%
+  as.character()
+
+# Produce final output table
+no2_output <- no2_output %>%
+  mutate(
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "no2_output"
+  )
+
+# View final outputs
+print(pm25_output)
+print(pm10_output)
+print(no2_output)
+
+
+```
+
+##Plot annual mean pm2.5, pm10 and no2 concentrations in Glasgow
+Here we create a plot for the annual means of each pollutant in Glasgow from 2012 to 2024
+
+```{r plot concentrations, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Set base font and colour palette
+base_font_size <- 26
+cbPalette <- c(
+  "#009E73", "black", "#E69F00", "#999999", 
+  "#F0E442", "#0072B2", "#D55E00", "#CC79A7", "#8B4513"  
+)
+
+# Prepare plot
+plot_data_air <- glasgow_annual %>%
+  mutate(
+    year = as.numeric(as.character(year)),
+    Pollutant = factor(pollutant, levels = c("pm2.5", "pm10", "no2"))
+  )
+
+# Create interactive plot
+interactive_plot_air <- ggplot(plot_data_air, aes(x = year, y = value, color = Pollutant, group = Pollutant)) +
+  geom_line(size = 1.2) +
+  geom_point(size = 2.5) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_air$year), max(plot_data_air$year), by = 1),
+    labels = scales::label_number(accuracy = 1)
+  ) +
+  scale_y_continuous(labels = scales::number_format(accuracy = 0.1)) +
+  scale_color_manual(values = cbPalette) +
+  labs(
+    title = "Glasgow Air Pollution",
+    x = "Year",
+    y = "Concentration (µg/m3)"
+  ) +
+  theme_minimal(base_size = 14)
+
+# Store interactive plot
+interactive_plot_air <- ggplotly(interactive_plot_air)
+
+# Fix x labels
+interactive_plot_air <- interactive_plot_air %>%
+  layout(
+    xaxis = list(
+      tickmode = "array",
+      tickvals = seq(min(plot_data_air$year), max(plot_data_air$year), by = 1),
+      ticktext = as.character(seq(min(plot_data_air$year), max(plot_data_air$year), by = 1))
+    )
+  )
+
+# Show plot
+interactive_plot_air
+
+# Save interactive plot as HTML
+html_file <- here("Outputs", "glasgow_air_quality_interactive.html")
+saveWidget(interactive_plot_air, html_file, selfcontained = TRUE)
+
+# Save a screenshot
+webshot(html_file,
+        file = here("Outputs", "glasgow_air_quality.png"),
+        vwidth = 1200, vheight = 800)
+
+
+```
+
+# Residents' exposure to air pollutants Indicator
+For this indicator we use data population-weighted pm2.5 concentrations from DEFRA. The data by UK local authority can be downloaded for each year from: https://uk-air.defra.gov.uk/data/pcm-data. There is currently data from 2012 up to 2024.  
+
+We download the data for each year, name each dataset by the relevant year (e.g., "2012") and store them in a folder named "Population-weighted annual mean PM2.5 by LA - DEFRA". We then load them here separately 
+
+## Load DEFRA Data
+Here we load the DEFRA datasets for each year from 2012 to 2024 separately and bind together. We only select data for 'Local Authority' = Glasgow City
+
+```{r load DEFRA data, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Set folder path
+folder <- here("Data", "Air Quality", "Population-weighted annual mean PM2.5 by LA - DEFRA")
+
+# List of files
+files <- list.files(folder, pattern = "*.csv", full.names = TRUE)
+
+# Function to read each file
+read_glasgow <- function(file) {
+  # Store year from filename
+  year <- tools::file_path_sans_ext(basename(file))
+  
+  # Read each file
+  df <- read_csv(file, skip = 2, col_names = FALSE, show_col_types = FALSE)
+  
+  # Keep only LA name (col A) and PM2.5 total (col B)
+  df <- df %>% select(LocalAuthority = X5, PM25_Total = X2)
+  
+  # Filter for Glasgow only
+  df <- df %>% filter(trimws(LocalAuthority) == "Glasgow City")
+  
+  # Add year column
+  df <- df %>% mutate(Year = as.integer(year))
+  
+  return(df)
+}
+
+# Apply function to all files and combine
+combined <- map_dfr(files, read_glasgow)
+
+```
+
+# Create table with population-weighted annual mean pm2.5 concentrations
+Here we create a table with the population-weighted annual mean pm2.5 concentrations for Glasgow. 
+
+```{r create table pm2.5 pw, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Convert table to wide format
+glasgow_annual_wide <- combined %>%
+  select(Year, PM2.5 = PM25_Total) %>%
+  arrange(Year)
+
+# Create the table
+glasgow_annual_wide %>%
+  kable(
+    caption = "Annual Mean Population-Weighted Concentrations of PM2.5 in Glasgow",
+    digits = 2,
+    row.names = FALSE
+  ) %>%
+  kable_styling(
+    full_width = FALSE,
+    bootstrap_options = c("striped", "hover", "condensed", "responsive")
+  )
+
+
+```
+
+## Produce CSV output for Digital Doughnut
+Here we produce a csv file with data for the indicator to be used as input in the Glasgow Digital Doughnut. 
+
+For missing years at the start and end of the series, we use linear extrapolation based on the trend of the first/last 3 years available with real values. 
+
+**Notes: Imputed values not used in the Digital Doughnut, but still produced**
+
+```{r produce csv dd CLAIR2}
+
+# Set indicators metadata
+DMNCD <- "CLAIR"
+UNIT <- "µg/m3"
+INDCD <- "CLAIR2"
+
+# Create indicator output
+pm25_population_output <- glasgow_annual_wide %>%
+  mutate(
+    LA = "Glasgow City",
+    VALUE = PM2.5
+    ) %>%
+  select(
+    Year,
+    LA,
+    VALUE
+    )
+
+# Change year format
+pm25_population_output <- pm25_population_output %>%
+  mutate(
+    YEAR = as.character(Year)
+    ) %>%
+  select(
+    YEAR,
+    LA,
+    VALUE
+    )
+
+# Add missing years and interpolate/extrapolate
+pm25_population_output <- pm25_population_output %>%
+  group_by(LA) %>%
+  tidyr::complete(
+    YEAR = as.character(2015:2024),
+    fill = list(VALUE = NA)
+    ) %>%
+  arrange(LA, as.numeric(YEAR)) %>%
+  mutate(
+    VALUE = impute_trend(VALUE, YEAR)
+    ) %>%
+  ungroup()
+
+# Flag real years
+real_years <- glasgow_annual_wide %>%
+  select(Year) %>%
+  mutate(
+    Year = as.character(Year)
+    ) %>%
+  pull(Year)
+
+# Add metadata
+pm25_population_output <- pm25_population_output %>%
+  mutate(
+    DMNCD = DMNCD,
+    INDCD = INDCD,
+    UNIT = UNIT,
+    REAL_IMP = ifelse(
+      YEAR %in% real_years,
+      "Real",
+      "Imputed"
+      )
+    ) %>%
+  select(
+    DMNCD,
+    INDCD,
+    YEAR,
+    VALUE,
+    UNIT,
+    LA,
+    REAL_IMP
+    )
+
+# Store final output name
+indicator_outputs <- c(
+  indicator_outputs,
+  "pm25_population_output"
+  )
+
+# View final output
+print(pm25_population_output)
+
+```
+
+## Plot population-weighted pm2.5 concentrations for Glasgow
+Here we create a plot from the table above. 
+
+```{r plot pw pm2.5, fig.width = 16, fig.height = 14, out.width = "90%"}
+
+# Base font size and colour palette
+base_font_size <- 26
+cbPalette <- c("#009E73")  
+
+# Prepare data
+plot_data_pm25 <- combined %>%
+  mutate(
+    Year = as.integer(Year),
+    PM25_Total = as.numeric(PM25_Total)
+  )
+
+# Create plot
+max_pm25 <- ceiling(max(plot_data_pm25$PM25_Total))
+max_y <- ceiling(max_pm25 / 7) * 7  
+
+static_plot_pm25 <- ggplot(plot_data_pm25, aes(x = Year, y = PM25_Total)) +
+  geom_line(color = cbPalette[1], size = 1.2) +
+  geom_point(color = cbPalette[1], size = 2.5) +
+  geom_text(aes(label = round(PM25_Total, 2)), 
+            vjust = -1.6, 
+            size = 6) +
+  scale_x_continuous(
+    breaks = seq(min(plot_data_pm25$Year), max(plot_data_pm25$Year), by = 1),
+    labels = function(x) as.character(x)
+  ) +
+  scale_y_continuous(
+    limits = c(0, max_y),
+    breaks = seq(0, max_y, by = 7),
+    labels = label_number(accuracy = 0.1)
+  ) +
+  labs(
+    title = "Annual Mean Pop-Weighted PM2.5 Concentrations in Glasgow",
+    x = "Year",
+    y = expression("PM2.5 Concentration (µg/m³)")
+  ) +
+  theme_minimal(base_size = base_font_size) +
+  theme(
+    plot.title = element_text(hjust = 0.5),
+    plot.background = element_rect(fill = "white", color = NA),
+    panel.background = element_rect(fill = "white", color = NA)
+  )
+
+# Show plot
+static_plot_pm25
+
+# Save plot
+ggsave(
+  filename = here("Outputs", "glasgow_pm25_pw.png"),
+  plot = static_plot_pm25,
+  width = 14,
+  height = 8,
+  dpi = 300, 
+  bg = "white"
+)
+
+```
+
+# Combine all outputs in one file
+Here we combine all Air Quality indicators into one file to be used in the Glasgow Digital Doughnut. 
+
+```{r combine all outputs csv}
+
+# Combine all indicator outputs into one df
+glasgow_indicators_output <- indicator_outputs %>%
+  mget(envir = .GlobalEnv) %>%
+  lapply(
+    function(x) {
+      x %>%
+        mutate(
+          YEAR = as.character(YEAR),
+          VALUE = as.numeric(VALUE),
+          LA = as.character(LA),
+          DMNCD = as.character(DMNCD),
+          INDCD = as.character(INDCD),
+          UNIT = as.character(UNIT),
+          REAL_IMP = as.character(REAL_IMP)
+        )
+    }
+  ) %>%
+  bind_rows()
+
+# Save Glasgow Air Quality indicators (with any imputed values)
+write.xlsx(
+  glasgow_indicators_output,
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "Air_Quality_Indicators_Glasgow.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# Save Glasgow Air Quality indicators (only real values)
+write.xlsx(
+  glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"),
+  file = here(
+    "Outputs",
+    "Final Indicator Outputs",
+    "Air_Quality_Indicators_Glasgow_Real_Only.xlsx"
+  ),
+  overwrite = TRUE
+)
+
+# View final output (with imputed values)
+print(glasgow_indicators_output)
+
+# View final output (real values only)
+print(glasgow_indicators_output %>%
+    filter(REAL_IMP == "Real"))
+
+```
+
+
+
+
+
+
+
