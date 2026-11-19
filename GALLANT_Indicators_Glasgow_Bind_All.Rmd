@@ -1,0 +1,199 @@
+---
+title: "GALLANT_Indicators_Glasgow_Bind_All"
+author: "Michail Georgiou"
+date: "2026-07-10"
+output:
+  html_document:
+    code_folding: hide
+---
+
+This script is to bind together all the xlsx files with outputs of the GALLANT indicators. The end xlsx file will be used as a source for the Glasgow Digital Doughnut. The files that will be bound together are files with real values only and are the following: 
+
+  *  1. Air_Quality_Indicators_Glasgow_Real_Only.xlsx
+  *  2. Copernicus_Indicators_Glasgow_Real_Only.xlsx
+  *  3. HA_Indicators_Glasgow_Real_Only.xlsx
+  *  4. GCC_Indicators_Glasgow_Real_Only.xlsx
+  *  5. GHS_Indicators_Glasgow_Real_Only.xlsx
+  *  6. HWBS_Indicators_Glasgow_Real_Only.xlsx
+  *  7. SEPA_Indicators_Glasgow_Real_Only.xlsx
+  *  8. SG_Indicators_Glasgow_Real_Only.xlsx
+  *  9. SHCS_Indicators_Glasgow_Real_Only.xlsx
+  *  10. SHS_Indicators_Glasgow_Real_Only.xlsx
+  *  11. UK_Gov_Indicators_Glasgow_Real_Only.xlsx
+  *  12. Indicators_Glasgow_Real_Luning.xlsx
+  *  13. ASHE_Indicators_Glasgow_Real_Only.xlsx
+  
+The end file covers a 10-year period from 2015 to 2024. For missing values in the middle of the series, we use simple linear interpolation. For missing values at the start/end of the series we carry forward/back the latest/earliest real value. 
+
+```{r setup, include=FALSE}
+
+knitr::opts_chunk$set(echo = TRUE)
+
+# load packages
+# install.packages("pacman")  # first time only
+pacman::p_load(tidyr, here, dplyr, readxl, purrr, openxlsx)
+
+```
+
+# Load all files
+Here we load all the individual xlsx output files. 
+
+```{r load files}
+
+# Set directory for "here" package
+here::i_am("UK_Gov_Data_Indicators.rmd")
+
+# Set file names
+files <- c(
+  "Air_Quality_Indicators_Glasgow_Real_Only.xlsx",
+  "Copernicus_Indicators_Glasgow_Real_Only.xlsx",
+  "HA_Indicators_Glasgow_Real_Only.xlsx",
+  "GCC_Indicators_Glasgow_Real_Only.xlsx",
+  "GHS_Indicators_Glasgow_Real_Only.xlsx",
+  "HWBS_Indicators_Glasgow_Real_Only.xlsx",
+  "SEPA_Indicators_Glasgow_Real_Only.xlsx",
+  "SG_Indicators_Glasgow_Real_Only.xlsx",
+  "SHCS_Indicators_Glasgow_Real_Only.xlsx",
+  "SHS_Indicators_Glasgow_Real_Only.xlsx",
+  "UK_Gov_Indicators_Glasgow_Real_Only.xlsx",
+  "Indicators_Glasgow_Real_Luning.xlsx",
+  "ASHE_Indicators_Glasgow_Real_Only.xlsx"
+  )
+
+# Read all and combine
+glasgow_indicators <- files %>%
+  map_dfr(
+    ~ read_excel(here("Outputs", "Final Indicator Outputs", .x)) %>%
+      select(-any_of("Note")) %>%
+      mutate(YEAR = as.numeric(YEAR))
+  )
+
+```
+
+# Data cleaning
+Here we clean the data and standardise any differences in wording and export as a single xlsx file. 
+
+```{r clean & export}
+
+# Data cleaning
+glasgow_indicators_clean <- glasgow_indicators %>%
+  mutate(
+    UNIT = recode(UNIT, "%" = "Percentage"),
+    LA = recode(LA, "Glasgow City" = "Glasgow")
+  )
+
+```
+
+# Imputation Process
+We want the data to cover the 10-year period between 2015 and 2024. For missing values in the middle of the series, we use simple linear interpolation. For missing values at the start/end of the series we carry forward/back the latest/earliest real value.
+
+```{r imputation process}
+
+# Create function for imputation
+impute_trend <- function(x) {
+
+  real <- which(!is.na(x))
+
+  if (length(real) == 0) {
+    return(x)
+  }
+
+  if (length(real) == 1) {
+    x[is.na(x)] <- x[real]
+    return(x)
+  }
+
+  first_real <- min(real)
+  last_real  <- max(real)
+
+  if (first_real < last_real) {
+
+    x[first_real:last_real] <- imputeTS::na_interpolation(
+      x[first_real:last_real],
+      option = "linear"
+    )
+
+  }
+
+  if (first_real > 1) {
+    x[1:(first_real - 1)] <- x[first_real]
+  }
+
+  if (last_real < length(x)) {
+    x[(last_real + 1):length(x)] <- x[last_real]
+  }
+
+  return(x)
+
+}
+
+# Expand df to include rows for missing years and impute
+df_imp <- glasgow_indicators_clean %>%
+  group_by(DMNCD, LA, INDCD) %>%
+  mutate(
+    has_window_data = any(YEAR >= 2015 & YEAR <= 2024 & !is.na(VALUE))
+  ) %>%
+  # Indicators with in-window data use only 2015-2024.
+  # Indicators with none (BIODIV2) keep data in years they have.
+  filter((YEAR >= 2015 & YEAR <= 2024) | !has_window_data) %>%
+  select(-has_window_data) %>%
+  complete(YEAR = 2015:2025) %>%
+  arrange(YEAR, .by_group = TRUE) %>%      
+  fill(UNIT, .direction = "downup") %>%
+  mutate(
+    VALUE = impute_trend(VALUE),
+    REAL_IMP = if_else(is.na(REAL_IMP), "Imputed", REAL_IMP)
+  ) %>%
+  filter(YEAR >= 2015, YEAR <= 2024) %>%
+  ungroup()
+
+# Mark all HLTH4 years as "Imputed" except 2023 (this is to match the prior calibration of the indicator)
+df_imp <- df_imp %>%
+  mutate(
+    REAL_IMP = if_else(
+      INDCD == "HLTH4" & YEAR != 2023,
+      "Imputed",
+      REAL_IMP
+    )
+  )
+
+# Mark the HOUS2 2024 data as "Imputed" (this is to match the creation of the indicator)
+df_imp <- df_imp %>%
+  mutate(
+    REAL_IMP = if_else(
+      INDCD == "HOUS2" & YEAR == 2024,
+      "Imputed",
+      REAL_IMP
+    )
+  )
+
+```
+
+# Export final file
+Here we export the final file to be used as a source in the Digital Doughnut
+
+```{r export final file}
+
+# Save final file
+write.xlsx(
+  df_imp %>%
+    mutate(
+      VALUE = round(VALUE, 2)
+    ) %>%
+    select(
+      DMNCD,
+      INDCD,
+      YEAR,
+      VALUE,
+      UNIT,
+      LA,
+      REAL_IMP
+    ),
+  file = here("Outputs", "Final Indicator Outputs", "GALLANT_Indicators_All.xlsx"),
+  overwrite = TRUE
+)
+
+```
+
+
+
