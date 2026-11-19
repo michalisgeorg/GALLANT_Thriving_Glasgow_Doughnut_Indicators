@@ -18,12 +18,6 @@ Further details on individual indicators, their interpretation and the wider fra
 
 Some indicators calculated or explored in the scripts are not included in the published Thriving Glasgow Doughnut. These are marked as **"not included/used in the DD"** and are provided for research and exploratory purposes only.
 
-## Repository structure
-
-The repository is organised around the scripts and workflows used to produce the Thriving Glasgow Doughnut indicators.
-
-A description of the main scripts, their purpose and the corresponding indicators will be provided here.
-
 ## Requirements and reproducibility
 
 The code is provided to support transparency and reproducibility of the indicator calculations.
