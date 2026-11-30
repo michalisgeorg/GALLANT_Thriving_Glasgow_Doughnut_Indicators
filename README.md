@@ -24,6 +24,8 @@ The code is provided to support transparency and reproducibility of the indicato
 
 Software requirements, package dependencies and instructions for running the scripts are documented alongside the relevant code.
 
+Each indicator script (`.Rmd` and `.ipynb`) runs independently and outputs a `.csv` file containing its respective indicators. To generate the complete set of indicators, all individual scripts must first be executed separately, followed by running `GALLANT_Indicators_Glasgow_Bind_All.Rmd` to combine all resulting `.csv` outputs into a single consolidated dataset.
+
 Users should consult the individual scripts for details of data inputs, processing steps and outputs.
 
 ## Data availability
