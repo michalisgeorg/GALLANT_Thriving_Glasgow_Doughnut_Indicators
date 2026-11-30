@@ -66,3 +66,15 @@ This work forms part of the **GALLANT research programme (Glasgow as a Living La
 ## License
 
 Please refer to the repository's LICENSE file for information on the terms under which the code can be used, modified and redistributed.
+
+### Third-party data licensing
+
+This repository does not redistribute any underlying raw datasets. All external datasets accessed via links in the scripts remain subject to their respective providers' terms of use and licenses, which include:
+
+- **Open Government Licence (OGL v3.0)** — applies to most UK Government, Scottish Government, Glasgow City Council, SEPA, NatureScot, NRS, ONS, and Forest Research datasets.
+- **Copernicus Open Access Data Policy** — applies to Copernicus satellite data.
+- **Creative Commons (CC BY)** — applies to UKCEH and Google Environmental Insights Explorer datasets.
+- **Restricted / End User Licences (EUL)** — applies to safeguarded survey microdata (e.g., Scottish Household Survey, Scottish House Condition Survey, NHSGGC Adult Health and Wellbeing Survey) accessed via the UK Data Service or data controllers.
+- **Proprietary / Academic Licences** — applies to Ordnance Survey MasterMap (accessed via PSGA/Edina Digimap) and Home Analytics data.
+
+Users are responsible for complying with the licensing and registration requirements of each data provider before downloading or using the datasets.
